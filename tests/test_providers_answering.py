@@ -1163,9 +1163,9 @@ class AMessageThatBroughtItsOwnKey(Answering):
         self.hosting_now()
         self.waited_for_a_turn()
         self.assertTrue(self.waited_until(lambda: self.delivered()))
-        message = arriving.messages(self.agent, arriving.standing_in(self.agent, "1180"))[0]
         self.assertTrue(self.waited_until(
-            lambda: answer_keys.held(self.agent, message["id"]) is None), "the key outlived its turn")
+            lambda: answer_keys.held(self.agent, "discord", "8841") is None),
+            "the key outlived its turn")
         for at in self.home.rglob("*"):
             if at.is_file():
                 self.assertNotIn(self.TOKEN.encode(), at.read_bytes(), at)
@@ -1175,7 +1175,7 @@ class AMessageThatBroughtItsOwnKey(Answering):
         landed = arriving.recorded(self.agent, "discord", "1180", "2207", "hello", "8841")
         key = answer_keys.read({"env": "MAX_TOKEN", "value": self.TOKEN,
                                 "until": time.time() + 3600})
-        answer_keys.hold(self.agent, landed.message, key)
+        answer_keys.hold(self.agent, "discord", "8841", key)
         key.until = time.time() - 1
         answers = answering.OnAChannel(self.where, lambda: hosting.Watching({}, {}, {}))
         answers.answer(self.agent, "discord", "1180", "2207", "hello", "8841", landed)
@@ -1191,9 +1191,9 @@ class AMessageThatBroughtItsOwnKey(Answering):
 
     def test_a_keyed_message_is_never_said_into_a_turn_already_running(self):
         landed = arriving.recorded(self.agent, "discord", "1180", "2207", "hello", "8841")
-        answer_keys.hold(self.agent, landed.message, answer_keys.read(
+        answer_keys.hold(self.agent, "discord", "8841", answer_keys.read(
             {"env": "MAX_TOKEN", "value": self.TOKEN, "until": time.time() + 3600}))
-        self.addCleanup(answer_keys.drop, self.agent, landed.message)
+        self.addCleanup(answer_keys.drop, self.agent, "discord", "8841")
         answers = answering.OnAChannel(self.where, lambda: hosting.Watching({}, {}, {}))
         with mock.patch.object(turns, "run", side_effect=turns.Busy("busy")) as ran, \
                 mock.patch.object(turns, "also_say", return_value=True) as said:
@@ -1202,7 +1202,7 @@ class AMessageThatBroughtItsOwnKey(Answering):
         said.assert_not_called()
         self.assertEqual(answering.TRIES, ran.call_count)
         # Still pending, so this gateway's own sweep can answer it with the same key.
-        self.assertIsNotNone(answer_keys.held(self.agent, landed.message))
+        self.assertIsNotNone(answer_keys.held(self.agent, "discord", "8841"))
 
 
 class ATurnThatMadeSomethingAndSaidNothing(Answering):

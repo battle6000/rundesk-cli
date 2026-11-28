@@ -656,7 +656,7 @@ class OnAChannel(IntoAChannel):
                     watching = _Streaming(self, agent, kind, place)
                     # Asked on every attempt rather than once, so a key a redelivery replaced is the
                     # one used, and dropped below only once a turn has answered with it.
-                    key = answer_keys.held(agent, landed.message)
+                    key = answer_keys.held(agent, kind, external_id)
                     got = turns.run(turns.Request(
                         agent=agent, prompt=body, conversation=landed.conversation,
                         situation=instructions.USER_TO_AGENT,
@@ -682,10 +682,10 @@ class OnAChannel(IntoAChannel):
                         became = FAILED
                     work.mark(became, external_id)
                     work.how = "answered"
-                    answer_keys.drop(agent, landed.message)
+                    answer_keys.drop(agent, kind, external_id)
                     return
                 except turns.Busy:
-                    if answer_keys.held(agent, landed.message) is not None:
+                    if answer_keys.held(agent, kind, external_id) is not None:
                         # **Never said into a turn already running.** That turn answers with
                         # another person's key or the agent's own, so this message waits for a
                         # turn of its own; the last attempt waits on the claim itself.
@@ -735,7 +735,7 @@ class OnAChannel(IntoAChannel):
             work.how = "failed"
             _note(self._where, f"channel {kind}: answering {place} went wrong ({why})", logs.ERROR)
             self._do_not_repeat_pending(agent, landed.message)
-            answer_keys.drop(agent, landed.message)
+            answer_keys.drop(agent, kind, external_id)
             with contextlib.suppress(Exception):
                 work.mark(FAILED, external_id)
         finally:

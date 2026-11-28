@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import support
 from rundesk.agents import directory
@@ -44,29 +45,43 @@ class ReadingAKey(unittest.TestCase):
 class HoldingAKey(unittest.TestCase):
 
     def tearDown(self):
-        answer_keys.drop("cole", 1)
+        answer_keys.drop("cole", "max", "6.2")
 
     def test_a_key_past_its_time_is_dropped_when_asked_for(self):
         key = answer_keys.read(a_key())
-        answer_keys.hold("cole", 1, key)
-        self.assertIs(key, answer_keys.held("cole", 1))
+        answer_keys.hold("cole", "max", "6.2", key)
+        self.assertIs(key, answer_keys.held("cole", "max", "6.2"))
         key.until = time.time() - 1
-        self.assertIsNone(answer_keys.held("cole", 1))
+        self.assertIsNone(answer_keys.held("cole", "max", "6.2"))
 
     def test_dropping_forgets_it_and_no_other_message_sees_it(self):
-        answer_keys.hold("cole", 1, answer_keys.read(a_key()))
-        self.assertIsNone(answer_keys.held("cole", 2))
-        self.assertIsNone(answer_keys.held("ava", 1))
-        answer_keys.drop("cole", 1)
-        self.assertIsNone(answer_keys.held("cole", 1))
+        answer_keys.hold("cole", "max", "6.2", answer_keys.read(a_key()))
+        self.assertIsNone(answer_keys.held("cole", "max", "6.3"))
+        self.assertIsNone(answer_keys.held("cole", "slack", "6.2"))
+        self.assertIsNone(answer_keys.held("ava", "max", "6.2"))
+        self.assertIsNone(answer_keys.held("cole", "max", None))
+        answer_keys.drop("cole", "max", "6.2")
+        self.assertIsNone(answer_keys.held("cole", "max", "6.2"))
 
-    def test_only_so_many_are_held_and_the_oldest_goes_first(self):
-        for message in range(answer_keys.HELD_AT_MOST + 1):
-            answer_keys.hold("many", message, answer_keys.read(a_key()))
-        self.assertIsNone(answer_keys.held("many", 0))
-        self.assertIsNotNone(answer_keys.held("many", answer_keys.HELD_AT_MOST))
-        for message in range(answer_keys.HELD_AT_MOST + 1):
-            answer_keys.drop("many", message)
+    def test_a_live_key_is_never_evicted_however_many_are_waiting(self):
+        """Review finding 3: an evicted live key would hand its message the owner's own value."""
+        for message in range(1000):
+            answer_keys.hold("many", "max", str(message), answer_keys.read(a_key()))
+        self.assertTrue(all(answer_keys.held("many", "max", str(message)) is not None
+                            for message in range(1000)))
+        for message in range(1000):
+            answer_keys.drop("many", "max", str(message))
+
+    def test_holding_a_key_clears_the_ones_whose_time_is_up(self):
+        old = answer_keys.read(a_key())
+        answer_keys.hold("cole", "max", "6.1", old)
+        old.until = time.time() - 1
+        answer_keys.hold("cole", "max", "6.2", answer_keys.read(a_key()))
+        self.assertNotIn(("cole", "max", "6.1"), answer_keys._held)
+
+    def test_a_key_is_kept_no_longer_than_a_day_whatever_it_says(self):
+        key = answer_keys.read(a_key(until=time.time() + 10 ** 9))
+        self.assertLessEqual(key.until, time.time() + answer_keys.LONGEST_LIFE)
 
 
 class AMessageCarryingAKey(support.Isolated):
@@ -98,15 +113,37 @@ class AMessageCarryingAKey(support.Isolated):
         return arriving.messages(self.agent, conversation)[0]
 
     def tearDown(self):
-        for message in range(1, 4):
-            answer_keys.drop(self.agent, message)
+        answer_keys.drop(self.agent, "test", "6.2")
         super().tearDown()
+
+    def held(self):
+        return answer_keys.held(self.agent, "test", "6.2")
 
     def test_the_key_is_held_for_that_message_and_the_message_is_answered(self):
         self.receive()
-        landed = self.answered[0][-1]
-        self.assertEqual(TOKEN, answer_keys.held(self.agent, landed.message).value)
+        self.assertEqual(1, len(self.answered))
+        self.assertEqual(TOKEN, self.held().value)
         self.assertNotIn(TOKEN, json.dumps(self.message(), default=str))
+
+    def test_the_key_is_held_before_the_message_can_be_found_pending(self):
+        """Review finding 2: a sweep finding the message between its write and its key saw none."""
+        seen = []
+        recorded = arriving.recorded
+
+        def writing(*args, **kwargs):
+            seen.append(self.held())
+            return recorded(*args, **kwargs)
+
+        with mock.patch.object(arriving, "recorded", side_effect=writing):
+            self.receive()
+        self.assertEqual(TOKEN, seen[0].value)
+
+    def test_a_stranger_or_a_message_without_an_id_never_has_a_key_held(self):
+        self.receive(user="m2")
+        self.assertIsNone(self.held())
+        self.receive(external_id=None)
+        self.assertEqual({}, {at: one for at, one in answer_keys._held.items()
+                              if at[0] == self.agent})
 
     def test_the_key_is_never_written_anywhere_under_the_install(self):
         self.receive()
@@ -117,17 +154,13 @@ class AMessageCarryingAKey(support.Isolated):
 
     def test_a_key_that_is_no_key_is_not_held(self):
         self.receive(answer_key=a_key(env="RUNDESK_HOME"))
-        landed = self.answered[0][-1]
-        self.assertIsNone(answer_keys.held(self.agent, landed.message))
+        self.assertIsNone(self.held())
 
-    def test_a_redelivery_replaces_a_key_still_waiting_but_never_revives_a_dropped_one(self):
+    def test_a_redelivery_replaces_the_key_held_and_starts_no_second_turn(self):
         self.receive()
-        landed = self.answered[0][-1]
         self.receive(answer_key=a_key(value="the-fresh-key"))
-        self.assertEqual("the-fresh-key", answer_keys.held(self.agent, landed.message).value)
-        answer_keys.drop(self.agent, landed.message)
-        self.receive(answer_key=a_key(value="a-late-key"))
-        self.assertIsNone(answer_keys.held(self.agent, landed.message))
+        self.assertEqual("the-fresh-key", self.held().value)
+        self.assertEqual(1, len(self.answered))
 
     def test_a_keyed_message_in_a_busy_conversation_is_marked_as_one_that_starts(self):
         self.busy = True

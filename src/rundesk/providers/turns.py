@@ -902,11 +902,14 @@ def _held(request: Request, held: int, watching, saying,
             answer_key=_live_key(request.answer_key))
         # **A turn nobody passed words to is still one a channel can speak into.** The words go
         # somewhere `also_say` can reach for exactly as long as this turn will read them.
+        # **Except a turn answering with one message's own key**: a word from any other message
+        # would be answered with that person's access, so such a turn takes none and the next
+        # message waits for a turn of its own (see `channels.answer_keys`).
         reachable = (Words(
             agent, request.conversation, turn,
             caller_agent=(request.caller_agent
                           if request.situation == instructions.AGENT_TO_AGENT else None))
-                     if can["steer"] and saying is None else None)
+                     if can["steer"] and saying is None and request.answer_key is None else None)
         if ours is not None:
             ours.can_reach(reachable)
         # A provider may invoke `rundesk messages` to recover context during this turn. SQLite's
@@ -1057,6 +1060,10 @@ def _the_brain(request: Request, provider_name: str, told: Dict[str, str], turn:
             # input would wait for an end that is not coming.
             stream.say(protocol.build_say_line(request.prompt))
             speaking = _speaking(agent, turn, stream, saying, reachable=reachable)
+            if speaking is None:
+                # Nothing will speak into this turn — one answering with a message's own key takes
+                # no word from anybody else — and a steerable brain reads until its input closes.
+                stream.no_more()
         else:
             # Told there is no more coming, so a brain that reads its input to the end can answer.
             stream.say(request.prompt)

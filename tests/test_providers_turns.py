@@ -19,7 +19,7 @@ from unittest import mock
 
 import support
 from rundesk.agents import directory, migration, records
-from rundesk.channels import arriving
+from rundesk.channels import answer_keys, arriving
 from rundesk.commands import agents as agents_command
 from rundesk.commands import automatic_updates
 from rundesk.core import paths
@@ -879,6 +879,37 @@ class SayingSomethingIntoARunningTurn(WithAnAgent):
         sent = [json.loads(one["event_data"]) for one in kept.list_turn_records("ava", got.turn)
                 if one["record_type"] == turns.SENT]
         self.assertTrue(any(one.get("mid_turn") and one["text"] == "stop at five" for one in sent))
+
+    def test_a_turn_answering_with_a_messages_own_key_takes_no_word_from_another(self):
+        """Review finding 1: a follow-up said into it would be answered with the asker's access."""
+        self.a_stand_in_told(self.agent, steer=True, say_nothing_and_finish=True)
+        reachable = []
+        brain = turns._the_brain
+
+        def watched(*args, **kwargs):
+            reachable.append(args[8] if len(args) > 8 else kwargs.get("reachable"))
+            return brain(*args, **kwargs)
+
+        key = answer_keys.read({"env": "MAX_TOKEN", "value": "an-askers-key",
+                                "until": time.time() + 3600})
+        with mock.patch.object(turns, "_the_brain", side_effect=watched):
+            self.run_turn()
+            self.run_turn(self.asking(answer_key=key))
+        self.assertIsNotNone(reachable[0], "an ordinary steerable turn takes words")
+        self.assertIsNone(reachable[1])
+
+    def test_a_steerable_turn_answering_with_its_own_key_is_told_nothing_more_is_coming(self):
+        """It takes no word, and a steerable brain reads until its input closes: it must still end."""
+        self.a_stand_in_told(self.agent, steer=True)
+        key = answer_keys.read({"env": "MAX_TOKEN", "value": "an-askers-key",
+                                "until": time.time() + 3600})
+        finished = []
+        running = threading.Thread(
+            target=lambda: finished.append(self.run_turn(self.asking(answer_key=key))), daemon=True)
+        running.start()
+        running.join(PATIENCE)
+        self.assertFalse(running.is_alive(), "a keyed steerable turn waited for words for ever")
+        self.assertEqual(kept.DONE, finished[0].turn_status)
 
     def test_a_brain_that_cannot_be_steered_still_answers(self):
         got = self.run_turn(saying=["this will not reach it"])

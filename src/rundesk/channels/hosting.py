@@ -1570,13 +1570,14 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any],
     # Last of the three blocks, because it is the one about the message rather than its contents —
     # what was attached and what was being answered both belong nearer what somebody typed.
     body = _also_who(body, record.get("display"), record.get("where"), record.get("mention"))
+    # **Kept in memory beside the message and never in it** — see `answer_keys` — and held *before*
+    # the message is written down, so nothing that finds the message pending can find it without its
+    # key. Only a message with the platform's own id can carry one. A redelivery's key replaces the
+    # one held, because a channel may issue a fresh key each time it hands a message over again.
+    key = answer_keys.read(record.get("answer_key")) if external else None
+    if key is not None:
+        answer_keys.hold(agent, kind, external, key)
     landed = arriving.recorded(agent, kind, place, who, body, external)
-    # **Kept in memory beside the message and never in it** — see `answer_keys`. A redelivery's key
-    # replaces one still waiting for its turn, because a channel may issue a fresh key each time it
-    # hands a message over again; once the turn has taken one there is nothing to replace.
-    key = answer_keys.read(record.get("answer_key"))
-    if key is not None and (landed.fresh or answer_keys.held(agent, landed.message) is not None):
-        answer_keys.hold(agent, landed.message, key)
     # A message carrying a key never joins a turn already running, because that turn answers with
     # another key or none; it waits for a turn of its own, and so it is marked as one that starts.
     if external and (key is not None or not _joining_one(agent, one, landed)):

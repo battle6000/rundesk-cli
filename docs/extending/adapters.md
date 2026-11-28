@@ -471,9 +471,11 @@ over any value the owner keeps under that name. `NAME` is an upper-case variable
 characters and never a `RUNDESK_` one, and Rundesk never lets it replace a name it decides for a
 turn. It is not written into the message, a turn record, a log or a file, so a gateway that restarts
 has lost it and answers a recovered message without it. One that is malformed or past `until`, at
-arrival or when its turn starts, is dropped and the turn gets what it always would. A message that
-carries one never joins a turn already running, because that turn answers with another key or none.
-A redelivery's key replaces one still waiting for its turn.
+arrival or when its turn starts, is dropped and the turn gets what it always would. It is held by your
+`external_id` before the message is recorded, so a message without one carries no key, and no key is
+kept more than a day. A message that carries one never joins a turn already running, and a turn
+answering with one takes no word from any other message, because either would answer one person
+with another's access. A redelivery's key replaces the one held.
 
 **`reply_to` is an object, and it is not the `reply_to` on a `deliver`.** One word, two records,
 two shapes, and they travel in opposite directions: outbound it is a bare id saying *this delivery is
