@@ -43,7 +43,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from rundesk import __version__
 from rundesk.agents import directory, records
 from rundesk.channels import adapters as channels_adapters
-from rundesk.channels import arriving, delivery, hosting
+from rundesk.channels import answer_keys, arriving, delivery, hosting
 from rundesk.channels import kept as channels_kept
 from rundesk.core import config, paths
 from rundesk.providers import accounts, adapters, continuations, instructions, kept, protocol, turns
@@ -654,11 +654,15 @@ class OnAChannel(IntoAChannel):
                 try:
                     work.start()
                     watching = _Streaming(self, agent, kind, place)
+                    # Asked on every attempt rather than once, so a key a redelivery replaced is the
+                    # one used, and dropped below only once a turn has answered with it.
+                    key = answer_keys.held(agent, landed.message)
                     got = turns.run(turns.Request(
                         agent=agent, prompt=body, conversation=landed.conversation,
                         situation=instructions.USER_TO_AGENT,
                         source=arriving.FROM_CHANNEL, place=place,
-                        inbound_messages=(landed.message,)), watching=watching.heard,
+                        inbound_messages=(landed.message,), answer_key=key),
+                        watching=watching.heard,
                         # The final attempt waits on the kernel's conversation claim. This thread
                         # owns the durable channel message, and without a later gateway sweep it is
                         # the one place that can guarantee an external active turn is followed by
@@ -678,8 +682,16 @@ class OnAChannel(IntoAChannel):
                         became = FAILED
                     work.mark(became, external_id)
                     work.how = "answered"
+                    answer_keys.drop(agent, landed.message)
                     return
                 except turns.Busy:
+                    if answer_keys.held(agent, landed.message) is not None:
+                        # **Never said into a turn already running.** That turn answers with
+                        # another person's key or the agent's own, so this message waits for a
+                        # turn of its own; the last attempt waits on the claim itself.
+                        if again + 1 < TRIES:
+                            time.sleep(BEFORE_ASKING_AGAIN)
+                        continue
                     admission = turns.Admission()
                     if turns.also_say(
                             agent, landed.conversation, body, (landed.message,), admission):
@@ -723,6 +735,7 @@ class OnAChannel(IntoAChannel):
             work.how = "failed"
             _note(self._where, f"channel {kind}: answering {place} went wrong ({why})", logs.ERROR)
             self._do_not_repeat_pending(agent, landed.message)
+            answer_keys.drop(agent, landed.message)
             with contextlib.suppress(Exception):
                 work.mark(FAILED, external_id)
         finally:

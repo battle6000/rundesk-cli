@@ -35,7 +35,7 @@ from unittest import mock
 
 import support
 from rundesk.agents import directory, records
-from rundesk.channels import arriving, delivery, hosting
+from rundesk.channels import answer_keys, arriving, delivery, hosting
 from rundesk.channels import hosting as answering_hosting
 from rundesk.channels import kept as channels_kept
 from rundesk.core import paths
@@ -1106,6 +1106,103 @@ class AMessageOnAChannelIsAnswered(Answering):
         self.assertFalse(
             self.waited_until(lambda: kept.list_turns(self.agent), NOT_GOING_TO_HAPPEN),
             "a stranger's message reached a brain")
+
+
+class AMessageThatBroughtItsOwnKey(Answering):
+    """BL266: the asker key a message brought is that message's turn's bearer, and nothing else's.
+
+    The adapter builds the key from its settings reversed, so the value a case looks for on disk is
+    never written there by the case itself.
+    """
+
+    TOKEN = "41|synthetic-asker-key-for-one-answer"
+    OWNERS = "the-helpers-own-issued-key"
+
+    def a_keyed_channel(self, expires_in=3600):
+        at = self.adapters / "discord"
+        at.write_text(AN_ADAPTER.replace(
+            "print(said, flush=True)",
+            "print(said.replace('@KEY@', settings['key'][::-1]), flush=True)"), encoding="utf-8")
+        at.chmod(0o755)
+        arrived = self.a_message_arrived(answer_key={
+            "env": "MAX_TOKEN", "value": "@KEY@", "until": time.time() + expires_in})
+        channels_kept.added(self.agent, "discord", {
+            "describes": "discord", "allowed": json.dumps(["2207"]),
+            "settings": json.dumps({"saying": arrived, "told": str(self.told), "refuse": "",
+                                    "key": self.TOKEN[::-1]})})
+
+    def turn_bearers(self):
+        """Every turn's `MAX_TOKEN`, with the owner's own value kept under that name."""
+        seen = []
+        talking = turns.adapters.talking_to
+
+        def captured(named, env, *args, **kwargs):
+            seen.append(env.get("MAX_TOKEN"))
+            return talking(named, env, *args, **kwargs)
+
+        self.enterContext(mock.patch.object(turns.adapters, "talking_to", side_effect=captured))
+        self.enterContext(mock.patch.object(
+            turns.environment, "owners_own", return_value={"MAX_TOKEN": self.OWNERS}))
+        return seen
+
+    def enterContext(self, manager):
+        value = manager.__enter__()
+        self.addCleanup(manager.__exit__, None, None, None)
+        return value
+
+    def test_the_turn_answering_it_reads_with_the_askers_key(self):
+        seen = self.turn_bearers()
+        self.a_keyed_channel()
+        self.hosting_now()
+        self.waited_for_a_turn()
+        self.assertEqual([self.TOKEN], seen)
+
+    def test_the_key_is_dropped_with_its_turn_and_never_written_down(self):
+        self.turn_bearers()
+        self.a_keyed_channel()
+        self.hosting_now()
+        self.waited_for_a_turn()
+        self.assertTrue(self.waited_until(lambda: self.delivered()))
+        message = arriving.messages(self.agent, arriving.standing_in(self.agent, "1180"))[0]
+        self.assertTrue(self.waited_until(
+            lambda: answer_keys.held(self.agent, message["id"]) is None), "the key outlived its turn")
+        for at in self.home.rglob("*"):
+            if at.is_file():
+                self.assertNotIn(self.TOKEN.encode(), at.read_bytes(), at)
+
+    def test_a_key_that_ran_out_before_its_turn_leaves_the_helpers_own_key(self):
+        seen = self.turn_bearers()
+        landed = arriving.recorded(self.agent, "discord", "1180", "2207", "hello", "8841")
+        key = answer_keys.read({"env": "MAX_TOKEN", "value": self.TOKEN,
+                                "until": time.time() + 3600})
+        answer_keys.hold(self.agent, landed.message, key)
+        key.until = time.time() - 1
+        answers = answering.OnAChannel(self.where, lambda: hosting.Watching({}, {}, {}))
+        answers.answer(self.agent, "discord", "1180", "2207", "hello", "8841", landed)
+        self.waited_for_a_turn()
+        self.assertEqual([self.OWNERS], seen)
+
+    def test_a_message_without_a_key_keeps_the_helpers_own_key(self):
+        seen = self.turn_bearers()
+        self.a_channel(saying=self.a_message_arrived())
+        self.hosting_now()
+        self.waited_for_a_turn()
+        self.assertEqual([self.OWNERS], seen)
+
+    def test_a_keyed_message_is_never_said_into_a_turn_already_running(self):
+        landed = arriving.recorded(self.agent, "discord", "1180", "2207", "hello", "8841")
+        answer_keys.hold(self.agent, landed.message, answer_keys.read(
+            {"env": "MAX_TOKEN", "value": self.TOKEN, "until": time.time() + 3600}))
+        self.addCleanup(answer_keys.drop, self.agent, landed.message)
+        answers = answering.OnAChannel(self.where, lambda: hosting.Watching({}, {}, {}))
+        with mock.patch.object(turns, "run", side_effect=turns.Busy("busy")) as ran, \
+                mock.patch.object(turns, "also_say", return_value=True) as said:
+            answers.answer(self.agent, "discord", "1180", "2207", "hello", "8841", landed)
+            self.assertTrue(self.waited_until(lambda: not answers._answering_messages))
+        said.assert_not_called()
+        self.assertEqual(answering.TRIES, ran.call_count)
+        # Still pending, so this gateway's own sweep can answer it with the same key.
+        self.assertIsNotNone(answer_keys.held(self.agent, landed.message))
 
 
 class ATurnThatMadeSomethingAndSaidNothing(Answering):

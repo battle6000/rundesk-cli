@@ -89,7 +89,7 @@ from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Protocol, Sequence, Set, Tuple
 
 from rundesk.agents import directory
-from rundesk.channels import adapters, arriving, credentials, kept
+from rundesk.channels import adapters, answer_keys, arriving, credentials, kept
 from rundesk.channels import files as naming
 from rundesk.utils import files, lines, locking, logs, programs
 
@@ -1571,7 +1571,15 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any],
     # what was attached and what was being answered both belong nearer what somebody typed.
     body = _also_who(body, record.get("display"), record.get("where"), record.get("mention"))
     landed = arriving.recorded(agent, kind, place, who, body, external)
-    if external and not _joining_one(agent, one, landed):
+    # **Kept in memory beside the message and never in it** — see `answer_keys`. A redelivery's key
+    # replaces one still waiting for its turn, because a channel may issue a fresh key each time it
+    # hands a message over again; once the turn has taken one there is nothing to replace.
+    key = answer_keys.read(record.get("answer_key"))
+    if key is not None and (landed.fresh or answer_keys.held(agent, landed.message) is not None):
+        answer_keys.hold(agent, landed.message, key)
+    # A message carrying a key never joins a turn already running, because that turn answers with
+    # another key or none; it waits for a turn of its own, and so it is marked as one that starts.
+    if external and (key is not None or not _joining_one(agent, one, landed)):
         # **The mark belongs to the message that starts a turn, and to no other.** Said the moment it
         # is written down rather than when something answers it — a message arriving is the whole of
         # that event — and said on a redelivery too, because the mark belongs to the message and an

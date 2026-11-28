@@ -1,7 +1,7 @@
 ---
 id: CAD
 name: The seam a channel adapter is reached through
-last_verified: 2026-09-03
+last_verified: 2026-11-28
 ---
 
 ## What this is
@@ -22,7 +22,7 @@ and how shared state is shown there.
 
 ## Requirements
 
-`R-CAD-25`, `R-CAD-26` and `R-CAD-27` are proven and name the checks that prove them. Every other
+`R-CAD-25` to `R-CAD-28` are proven and name the checks that prove them. Every other
 row carries the acceptance that has not been executed rather than a citation: `R-CAD-*` is cited in
 `src/rundesk/providers/answering.py`, but a citation is not a check. The mechanics of the unproven
 rows were inspected against [adapters.md](../extending/adapters.md),
@@ -57,6 +57,7 @@ rows were inspected against [adapters.md](../extending/adapters.md),
 | ✅ | R-CAD-25 | An adapter may report the platform's own identifier for the place a message or gesture came from, and is handed the allowed senders and the allowed places as two separate values. An adapter that reports no place, and one that has never heard of the second value, keeps working unchanged. | `test_an_adapter_is_handed_the_senders_bare_and_the_places_apart` (hosting and command), `test_an_arrival_that_names_no_place_still_admits_a_named_sender`, `test_the_stable_place_is_carried_in_a_field_of_its_own` |
 | ✅ | R-CAD-26 | Where a caller waited for a delivery to land and no acknowledgement arrived, the agent's log says so and names how many of the deliveries are still outstanding, counted after the wait so a late acknowledgement is never reported as an unanswered one. It records that the outcome is unknown, never that the platform refused: an adapter that acknowledges nothing is a whole adapter and no turn fails over the line. | `test_a_delivery_nobody_ever_answered_is_said_rather_than_passed_over`, `test_only_the_deliveries_still_outstanding_are_counted`, `test_a_delivery_that_was_answered_is_not_reported_as_unanswered` |
 | ✅ | R-CAD-27 | An answer is composed for the surface that will show it, from the `stream` capability the adapter declares. Where a surface shows a turn as it happens, each finished thought is delivered as it is superseded, marked as something said on the way to the answer, and the answer is the last thought. Where a surface shows nothing until the end, no such delivery is sent and the answer is every finished thought **after the brain's last tool call**, joined — so several closing thoughts all survive while what was said before and between the tools, which is working narration, is in neither. An explicit final supersedes in both, and the latest one alone is the answer rather than every marked one joined. Where such a turn completes and closes without a word after its last tool call, one short factual line is delivered rather than nothing at all — it claims neither success nor failure and says nothing about what the work did — while a turn somebody stopped stays silent. An adapter that declares nothing keeps the first behaviour, no surface infers the phase from the text, and a file declared in an unposted thought still travels with the answer. | `test_a_surface_that_shows_only_the_answer_is_given_every_finished_thought`, `test_working_narration_is_left_out_of_a_quiet_surfaces_answer`, `test_a_quiet_surface_posts_only_the_latest_of_two_explicit_finals`, `test_a_completed_quiet_turn_that_closed_on_nothing_still_says_so`, `test_a_stopped_quiet_turn_that_closed_on_nothing_stays_silent`, `test_a_surface_that_shows_a_turn_as_it_happens_still_gets_commentary`, `test_an_adapter_that_declares_nothing_keeps_the_commentary_it_always_had`, `test_a_file_declared_in_an_unposted_thought_still_goes_with_the_answer`, `test_a_remark_says_it_is_one_so_a_final_only_surface_can_tell`, `test_a_delivery_marked_as_a_remark_is_still_shown_here` (Discord), `test_something_said_on_the_way_to_an_answer_is_not_posted` (Slack), and the composition itself in `test_every_thought_after_the_last_tool_joins_in_the_order_it_was_said`, `test_working_narration_before_and_between_the_tools_is_left_out`, `test_the_latest_explicit_final_is_the_whole_closing_response`, `test_a_turn_that_closed_at_a_tool_boundary_has_no_closing_response` (protocol) |
+| ✅ | R-CAD-28 | An `arrived` may carry an `answer_key`, a credential good for answering that one message. Rundesk holds it in memory only and gives it to the one turn answering that message, under the name the adapter chose and over the owner's own value of that name, never over a name Rundesk decides. It is never written into the message, a turn record, a log or a file. A message carrying one never joins a turn already running. A key that is malformed, names a `RUNDESK_` variable or has expired by the time the turn starts is not used, and the turn gets the owner's own value as before. | `test_the_turn_answering_it_reads_with_the_askers_key`, `test_the_key_is_dropped_with_its_turn_and_never_written_down`, `test_a_key_that_ran_out_before_its_turn_leaves_the_helpers_own_key`, `test_a_message_without_a_key_keeps_the_helpers_own_key`, `test_a_keyed_message_is_never_said_into_a_turn_already_running` (answering), `test_the_key_is_never_written_anywhere_under_the_install`, `test_anything_a_turn_could_not_use_is_no_key`, `test_a_keyed_message_in_a_busy_conversation_is_marked_as_one_that_starts` (answer keys), `test_it_stands_over_the_owners_value_of_the_same_name`, `test_it_never_takes_a_name_rundesk_decides_set_or_unset` (environment), and Max's `AskerKey` cases |
 
 ## Open questions
 
@@ -68,6 +69,9 @@ rows were inspected against [adapters.md](../extending/adapters.md),
 - The maintained real-platform acceptance protocol and release gate. Offline lifecycle tests
   cannot prove service reconnection or display behavior.
 - Whether `R-CAD-16` was withdrawn deliberately. The numbering skips it.
+- Whether an answer key should survive a gateway restart. It is held in memory only, so a message the
+  replacement gateway recovers is answered with the owner's own value. Keeping a marker that says a key
+  is needed (never the key) would let that turn refuse instead, and is a stored-format change.
 - Out of scope, and deliberately: provider-adapter behavior, platform-specific presentation —
   Discord's in [channel-discord.md](./channel-discord.md) and Slack's in
   [channel-slack.md](./channel-slack.md) — a marketplace or remote adapter registry, and per-place

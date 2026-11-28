@@ -133,6 +133,27 @@ class TheOwnersOwnValues(support.Isolated):
             list(owners.items()))))))
 
 
+class AKeyForAnsweringOneMessage(support.Isolated):
+    """BL266: a message's own key stands over the owner's value of that name, for that turn only."""
+
+    def test_it_stands_over_the_owners_value_of_the_same_name(self):
+        said = built(owners={"MAX_TOKEN": "the-helpers-own-key", "OTHER": "kept"},
+                     answer_key=("MAX_TOKEN", "the-askers-key"))
+        self.assertEqual("the-askers-key", said["MAX_TOKEN"])
+        self.assertEqual("kept", said["OTHER"])
+
+    def test_without_one_the_owners_value_reaches_the_turn_unchanged(self):
+        said = built(owners={"MAX_TOKEN": "the-helpers-own-key"})
+        self.assertEqual("the-helpers-own-key", said["MAX_TOKEN"])
+
+    def test_it_never_takes_a_name_rundesk_decides_set_or_unset(self):
+        for name in (environment.CWD, environment.AGENT, environment.ANSWERING,
+                     environment.RESUME, environment.INSTALL, "PATH", "TERM"):
+            with self.subTest(name=name):
+                said = built(answer_key=(name, "hijacked"))
+                self.assertNotEqual("hijacked", said.get(name))
+
+
 class WhatThisProcessKnowsDoesNotLeak(support.Isolated):
     def test_a_variable_nobody_named_does_not_reach_the_adapter(self):
         os.environ["SOMETHING_PRIVATE"] = "a secret"

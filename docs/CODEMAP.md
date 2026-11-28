@@ -36,7 +36,7 @@ bridge.
 | `agents/` | 5 | agent identity, home, records, and the per-agent store |
 | `gateways/` | 6 | the hosting process and its `launchd` job |
 | `providers/` | 11 | turns, continuations, and the provider-adapter boundary |
-| `channels/` | 7 | conversations, authorization, and the channel-adapter boundary |
+| `channels/` | 8 | conversations, authorization, and the channel-adapter boundary |
 | `schedules/` | 4 | recurring and one-time work, and the claim that runs it once |
 | `delegations/` | 3 | one agent's ask of another, and the answer it returns |
 | `skills/` | 6 | the catalog index and per-agent grants |

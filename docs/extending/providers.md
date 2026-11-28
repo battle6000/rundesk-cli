@@ -466,6 +466,11 @@ invalid values use `low`. That low default applies to both fresh and resumed con
 explicit valid owner setting wins on either path, because effort is selected once when the Grok ACP
 process is launched, before a new session is opened or an existing session is loaded.
 
+**One more name may be set, by a channel and for one turn.** A message that arrived with an
+[`answer_key`](adapters.md#arrived-in-detail) has it set under the name the channel chose, over the
+owner's own value of that name, in the turn answering that message only. It never takes a name on
+this table.
+
 **A name on this table is one an owner's own value may never take**, including on a turn where
 rundesk leaves it unset — deciding to say nothing is still rundesk deciding. Being unset therefore
 means rundesk had nothing to say, never that the name is free.

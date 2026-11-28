@@ -1130,6 +1130,73 @@ class SearchAndFetch(Scripted):
                          json.loads(out.stdout))
 
 
+class AskerKey(Scripted):
+    """BL266: a claim's `max_token` reaches Rundesk with that one message and nowhere else."""
+
+    TOKEN = "41|synthetic-asker-key-for-one-answer"
+
+    def claimed(self, answer, run=6):
+        self.script = lambda route, body: answer if route == "claim" else self.reply(route, body)
+        run = {"run": run, "attempt": 2, "conversation": "t4", "user": "m3", "text": "what is due?"}
+        self.assertTrue(self.core.inbox({"runs": [run]}))
+        return next(s for s in self.said if s.get("say") == "arrived")
+
+    def later(self, seconds=3600):
+        return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + seconds))
+
+    def test_a_claim_with_a_live_key_hands_it_on_under_the_helper_key_name(self):
+        expires = self.later()
+        arrived = self.claimed((200, {"max_token": self.TOKEN, "max_token_expires_at": expires}, {}))
+        key = arrived["answer_key"]
+        self.assertEqual(("MAX_TOKEN", self.TOKEN), (key["env"], key["value"]))
+        self.assertAlmostEqual(self.max.an_instant(expires), key["until"])
+
+    def test_a_named_variable_carries_the_key_instead(self):
+        self.core.asker_key_env = "MAX_HELPER_KEY"
+        arrived = self.claimed((200, {"max_token": self.TOKEN,
+                                      "max_token_expires_at": self.later()}, {}))
+        self.assertEqual("MAX_HELPER_KEY", arrived["answer_key"]["env"])
+
+    def test_no_key_an_expired_key_or_an_unreadable_time_hands_on_none(self):
+        for run, answer in enumerate(([], {}, {"max_token": self.TOKEN},
+                       {"max_token": self.TOKEN, "max_token_expires_at": self.later(-5)},
+                       {"max_token": self.TOKEN, "max_token_expires_at": "tomorrow"},
+                       {"max_token": self.TOKEN, "max_token_expires_at": "2099-01-01T00:00:00"},
+                       {"max_token": "", "max_token_expires_at": self.later()},
+                       {"max_token": 41, "max_token_expires_at": self.later()}), start=1):
+            self.said.clear()
+            arrived = self.claimed((200, answer, {}), run)
+            self.assertNotIn("answer_key", arrived, answer)
+            self.assertEqual("what is due?", arrived["text"])
+
+    def test_a_z_suffixed_time_is_read_as_utc(self):
+        self.assertEqual(self.max.an_instant("2030-01-01T00:00:00+00:00"),
+                         self.max.an_instant("2030-01-01T00:00:00Z"))
+
+    def test_the_key_is_never_written_or_noted_by_the_adapter(self):
+        self.claimed((200, {"max_token": self.TOKEN, "max_token_expires_at": self.later()}, {}))
+        notes = [s for s in self.said if s.get("say") != "arrived"]
+        self.assertNotIn(self.TOKEN, json.dumps(notes))
+        for at in self.home.rglob("*"):
+            if at.is_file():
+                self.assertNotIn(self.TOKEN.encode(), at.read_bytes(), at)
+
+    def check(self, *also):
+        env = dict(os.environ, MAX_CHANNEL_SECRET="synthetic-secret",
+                   RUNDESK_SETTINGS=json.dumps({"endpoint": self.endpoint}))
+        out = subprocess.run([sys.executable, "-B", str(support.CHECKOUT / "src" / "channels" / "max"),
+                              "--check", *also], capture_output=True, text=True, timeout=20, env=env)
+        return json.loads(out.stdout)
+
+    def test_check_keeps_a_named_variable_and_refuses_one_of_rundesks(self):
+        self.assertNotIn("asker_key_env", self.check()["settings"])
+        self.assertEqual("MAX_HELPER_KEY",
+                         self.check("--asker-key-env", "MAX_HELPER_KEY")["settings"]["asker_key_env"])
+        for name in ("RUNDESK_HOME", "max_token", "1KEY"):
+            refused = self.check("--asker-key-env", name)
+            self.assertFalse(refused["ok"], name)
+
+
 class AdapterKillPoint(Scripted):
     """The adapter's F5 point: inert unless `RUNDESK_TEST_KILL_AT` names it, and then only once."""
 

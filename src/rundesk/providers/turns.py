@@ -59,7 +59,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from rundesk.agents import directory, records
-from rundesk.channels import arriving
+from rundesk.channels import answer_keys, arriving
 from rundesk.core import paths
 from rundesk.providers import (
     accounts,
@@ -185,6 +185,10 @@ class Request(NamedTuple):
     expected_provider_alias: Optional[str] = None
     #: The alias admitted with an explicit provider, or ``None`` for its implicit default.
     provider_alias: Optional[str] = None
+    #: A key good for answering this turn's one inbound message, held in memory only — see
+    #: `channels.answer_keys`. Set in this turn's environment if it is still live when the turn
+    #: starts, and never written into anything the turn keeps.
+    answer_key: Optional[answer_keys.AnswerKey] = None
 
 
 class Outcome(NamedTuple):
@@ -894,7 +898,8 @@ def _held(request: Request, held: int, watching, saying,
             raw=raw, model=effective_model, resume=resume,
             settings=settings, answering=request.answering,
             preface=prompt.text, owners=environment.owners_own(),
-            provider_alias=provider_alias, provider_account_home=account_home)
+            provider_alias=provider_alias, provider_account_home=account_home,
+            answer_key=_live_key(request.answer_key))
         # **A turn nobody passed words to is still one a channel can speak into.** The words go
         # somewhere `also_say` can reach for exactly as long as this turn will read them.
         reachable = (Words(
@@ -919,6 +924,11 @@ def _held(request: Request, held: int, watching, saying,
             began_at, _how_big(raw), time.monotonic() - began, ours=ours,
             provider_alias=provider_alias))
     return settling.outcome
+
+
+def _live_key(key: Optional[answer_keys.AnswerKey]) -> Optional[Tuple[str, str]]:
+    """The key as the environment takes it, or `None` once it has run out while this turn waited."""
+    return (key.env, key.value) if key is not None and key.live() else None
 
 
 def _admit(request: Request) -> _TurnAdmission:

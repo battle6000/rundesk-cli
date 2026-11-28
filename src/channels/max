@@ -8,6 +8,7 @@ Outbound files are verified and snapshotted before they are journalled, then sta
 import argparse
 import collections
 import contextlib
+import datetime
 import errno
 import fcntl
 import hashlib
@@ -52,6 +53,11 @@ A_THREAD = re.compile(r"t[1-9][0-9]*")
 #: Test only: names one SIGKILL point for an end-to-end failure run (contract §20 F5). Inert unless set.
 KILL_AT = "RUNDESK_TEST_KILL_AT"
 AFTER_CLAIM = "adapter-after-claim"
+#: Where a turn finds the asker key `claim` hands over: the name the helper's own Max key is kept
+#: under, so the same name reads Max as the asking person for that one turn. `--asker-key-env` names
+#: another; Rundesk refuses its own `RUNDESK_` names.
+ASKER_KEY_ENV = "MAX_TOKEN"
+A_KEY_NAME = re.compile(r"(?!RUNDESK_)[A-Z][A-Z0-9_]{0,63}")
 
 
 class Superseded(Exception):
@@ -441,8 +447,10 @@ def retry_after(headers: Dict[str, str]) -> float:
 class Core:
     def __init__(self, client: Client, journal: Journal, applied: int,
                  emit: Callable[[Dict[str, Any]], None], active_poll: float = 3,
-                 idle_poll: float = 15, allowed: Optional[List[str]] = None) -> None:
+                 idle_poll: float = 15, allowed: Optional[List[str]] = None,
+                 asker_key_env: str = ASKER_KEY_ENV) -> None:
         self.client, self.journal, self.emit = client, journal, emit
+        self.asker_key_env = asker_key_env
         # The journal stands inside the channel home, which is where every staged file belongs.
         self.home = journal.at.parent
         self.allowed = ([one for one in os.environ.get("RUNDESK_ALLOW", "").split(",") if one]
@@ -848,16 +856,43 @@ class Core:
             arrived.update(say="arrived", external_id=receipt, receipt=receipt)
             if landed:
                 arrived["attachments"] = landed
+            key = self.asker_key(result)
+            if key is not None:
+                arrived["answer_key"] = key
             self.say(arrived)
             if tries == 9:
                 self.note("Max message has been handed to Rundesk ten times without a receipt")
             fresh = True
         return fresh
 
+    def asker_key(self, claimed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The asker key a claim handed over, for the one turn answering it; `None` without a live one.
+
+        Max makes one for a person's message to a helper holding its own helper key. Absent, malformed
+        or already expired, the turn is given nothing and the helper reads with its own key as before.
+        The value is handed to Rundesk on the pipe and never journalled, noted or written here.
+        """
+        token, expires = claimed.get("max_token"), claimed.get("max_token_expires_at")
+        if not isinstance(token, str) or not token or not isinstance(expires, str):
+            return None
+        until = an_instant(expires)
+        if until is None or until <= time.time():
+            return None
+        return {"env": self.asker_key_env, "value": token, "until": until}
+
     def fetched(self, files: List[Any], message: str) -> List[Dict[str, Any]]:
         """Bring a run's files into the channel home. A refused file is left out and said so."""
         return bring(self.client, files[:MOST_FILES], self.home / "fetched" / message,
                      lambda one: "attachments/%d" % one, self.note)
+
+
+def an_instant(said: str) -> Optional[float]:
+    """An ISO 8601 time with its offset, as epoch seconds; `None` for anything else."""
+    try:
+        when = datetime.datetime.fromisoformat(said[:-1] + "+00:00" if said.endswith("Z") else said)
+    except ValueError:
+        return None
+    return when.timestamp() if when.tzinfo is not None else None
 
 
 def killed_for_a_test(home: Path, point: str) -> None:
@@ -902,7 +937,8 @@ def bring(client: Client, files: List[Any], folder: Path, route: Callable[[int],
     return landed
 
 
-def serve(client: Client, home: Path, emit: Callable[[Dict[str, Any]], None]) -> int:
+def serve(client: Client, home: Path, emit: Callable[[Dict[str, Any]], None],
+          asker_key_env: str = ASKER_KEY_ENV) -> int:
     status, checked, _headers = client.request("GET", "check")
     if status in {401, 410}:
         return 78
@@ -910,7 +946,7 @@ def serve(client: Client, home: Path, emit: Callable[[Dict[str, Any]], None]) ->
         return 1
     journal = Journal(home / "journal", checked["current_stream"], checked["applied_seq"],
                       lambda text: emit({"say": "note", "level": "warning", "text": text}))
-    core = Core(client, journal, checked["applied_seq"], emit)
+    core = Core(client, journal, checked["applied_seq"], emit, asker_key_env=asker_key_env)
     threads = [threading.Thread(target=core.post), threading.Thread(target=core.poll)]
     try:
         for thread in threads:
@@ -1150,7 +1186,14 @@ def main(argv: List[str]) -> int:
         if checking:
             parser = argparse.ArgumentParser(prog="max --check")
             parser.add_argument("--endpoint", default=settings.get("endpoint"))
-            settings["endpoint"] = parser.parse_args(argv[1:]).endpoint
+            parser.add_argument("--asker-key-env", default=settings.get("asker_key_env"))
+            parsed = parser.parse_args(argv[1:])
+            settings["endpoint"] = parsed.endpoint
+            if parsed.asker_key_env is not None:
+                if not A_KEY_NAME.fullmatch(parsed.asker_key_env):
+                    raise ValueError("--asker-key-env must be an upper-case variable name "
+                                     "that is not one of Rundesk's own")
+                settings["asker_key_env"] = parsed.asker_key_env
         if not secret:
             raise ValueError("nothing set MAX_CHANNEL_SECRET")
         client = Client(settings.get("endpoint") or "", secret)
@@ -1163,7 +1206,10 @@ def main(argv: List[str]) -> int:
                   "notify_place": "notices", "settings": settings,
                   "secret": {"env": ["MAX_CHANNEL_SECRET"]}})
             return 0
-        return serve(client, Path(os.environ["RUNDESK_CHANNEL_HOME"]), emit)
+        named = settings.get("asker_key_env")
+        return serve(client, Path(os.environ["RUNDESK_CHANNEL_HOME"]), emit,
+                     named if isinstance(named, str) and A_KEY_NAME.fullmatch(named)
+                     else ASKER_KEY_ENV)
     except Superseded as why:
         emit({"say": "note", "level": "error", "text": str(why)})
         return 78

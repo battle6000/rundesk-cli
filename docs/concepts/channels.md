@@ -132,6 +132,14 @@ files both ways, notices, delegation lines and child-thread replies, and answers
 loopback HTTP for isolated tests. Redirects are refused so the bearer secret stays at that endpoint.
 The allow list uses Max's `m<member-id>` sender ids; Rundesk still decides admission.
 
+**Asker key.** When `claim` answers a person's message to a helper holding its own helper key with
+`max_token` and a future `max_token_expires_at`, the adapter hands it on as that message's
+[`answer_key`](../extending/adapters.md#arrived-in-detail), under `MAX_TOKEN` or the name given with
+`--with '--endpoint … --asker-key-env NAME'`. Name the variable the helper's own Max key is kept
+under, so that turn's REST and MCP reads, which take the bearer from that variable, read with the
+asking person's access. With no key, an expired one or an unreadable time, the helper keeps its own
+key. The adapter never journals or notes the value.
+
 Inbox reads are short polls, with one outstanding request: three seconds after a completed active
 or fresh poll, fifteen seconds when idle. A bodyless `204` is a successful heartbeat. Posting and
 stdin draining run independently, so a delayed post cannot block a steering message or Stop.

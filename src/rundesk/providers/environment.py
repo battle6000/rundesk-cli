@@ -152,7 +152,8 @@ def for_turn(*, agent: str, home: Path, provider_home: Path, skills: Path, turn:
              resume: Optional[str] = None, settings: Optional[str] = None,
              preface: str = "", owners: Optional[Mapping[str, str]] = None,
              answering: Optional[str] = None, provider_alias: Optional[str] = None,
-             provider_account_home: Optional[Path] = None) -> Dict[str, str]:
+             provider_account_home: Optional[Path] = None,
+             answer_key: Optional[Tuple[str, str]] = None) -> Dict[str, str]:
     """Everything an adapter is told about this turn.
 
     Keyword-only throughout, and deliberately: this has thirteen things to say and a caller that got
@@ -161,6 +162,11 @@ def for_turn(*, agent: str, home: Path, provider_home: Path, skills: Path, turn:
 
     `owners` is the owner's own values, already produced. Handed in rather than read here because
     producing one may run somebody else's program, and this is called from inside a turn.
+
+    `answer_key` is `(name, value)`: a key good for answering this turn's one message, which a
+    channel handed over with it (see `channels.answer_keys`). **It stands over the owner's own value
+    under that name**, because that is the point of it — the agent's ordinary key, read by the same
+    name, becomes the asking person's for this one turn — and **never over a name rundesk decides**.
     """
     said = adapters.environment({
         CWD: str(home),
@@ -195,7 +201,12 @@ def for_turn(*, agent: str, home: Path, provider_home: Path, skills: Path, turn:
         if value:
             said[name] = value
     said["PATH"] = _reachable(said.get("PATH", ""))
-    return _also_the_owners(said, owners, tuple(name for name, _ in sometimes))
+    reserved = tuple(name for name, _ in sometimes)
+    decided = set(said) | set(reserved)
+    said = _also_the_owners(said, owners, reserved)
+    if answer_key is not None and answer_key[0] not in decided:
+        said[answer_key[0]] = answer_key[1]
+    return said
 
 
 def _reachable(inherited: str) -> str:

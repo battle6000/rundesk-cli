@@ -462,6 +462,18 @@ for goes to stderr; see [the rules](#the-rules-that-will-bite).
 | `where` | optional | **one ordinary sentence** saying where this was said — `a direct message`, `the ops room in Acme`. Rundesk never parses it and never names a room itself; what a place is called is the one thing only you know |
 | `external_place` | optional | the platform's own id for the place this was said in. **Read, and read for one thing only** — see [who may be answered](#who-may-be-answered). Never shown, never stored, never parsed |
 | `reply_to` | optional | the earlier message this one answers — see below. Left out entirely when it answers nothing |
+| `answer_key` | optional | a credential good for answering **this message only** — see below |
+
+**`answer_key` is `{"env": NAME, "value": "...", "until": <epoch seconds>}`**, a credential the
+platform issued for answering this one message, such as Max's asker key. Rundesk holds it in memory
+and nowhere else, and sets it as `NAME` in the environment of the one turn answering this message,
+over any value the owner keeps under that name. `NAME` is an upper-case variable name of at most 64
+characters and never a `RUNDESK_` one, and Rundesk never lets it replace a name it decides for a
+turn. It is not written into the message, a turn record, a log or a file, so a gateway that restarts
+has lost it and answers a recovered message without it. One that is malformed or past `until`, at
+arrival or when its turn starts, is dropped and the turn gets what it always would. A message that
+carries one never joins a turn already running, because that turn answers with another key or none.
+A redelivery's key replaces one still waiting for its turn.
 
 **`reply_to` is an object, and it is not the `reply_to` on a `deliver`.** One word, two records,
 two shapes, and they travel in opposite directions: outbound it is a bare id saying *this delivery is
