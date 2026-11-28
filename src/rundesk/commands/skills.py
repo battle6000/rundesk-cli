@@ -28,13 +28,14 @@ retires three grants the answer is yes.
 import argparse
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from rundesk.agents import directory
-from rundesk.commands import Subcommands, env, failed
+from rundesk.commands import Subcommands, env, failed, print_json
 from rundesk.core import paths, secrets
 from rundesk.exits import FAILED, OK
 from rundesk.skills import catalogs, doctor, grants, library, needs
+from rundesk.teams import catalogs as team_catalogs
 from rundesk.utils import archives, locking
 from rundesk.utils.terminal import NOTHING, as_table
 
@@ -54,11 +55,15 @@ def register(sub: Subcommands) -> None:
     not make a usage error — they asked to be told what would happen, which is what they get.
     """
     said = sub.add_parser("skills", help="the skills this install has, and who holds which")
+    said.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                      help="write one machine-readable JSON response")
     what = said.add_subparsers(dest="what", metavar="<what>")
 
     shown = what.add_parser("list", help="every skill, or the ones one agent holds")
     shown.add_argument("agent", metavar="<agent>", nargs="?", default=None,
                        help="whose skills to show; without one, every skill there is")
+    shown.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                       help="write one machine-readable JSON response")
 
     what.add_parser("catalogs", help="every catalog, its version and where it came from")
 
@@ -121,7 +126,7 @@ def cmd_skills(args: argparse.Namespace, fetching: Optional[catalogs.Fetching] =
 
     what = getattr(args, "what", None)
     if what in (None, "list"):
-        return _listed(getattr(args, "agent", None))
+        return _listed(getattr(args, "agent", None), getattr(args, "json", False))
     if what == "catalogs":
         return _catalogs()
     if what == "install":
@@ -167,9 +172,26 @@ def refreshed(refreshing: Optional[catalogs.Fetching] = None) -> List[str]:
     build this replaces had `update` reach into the skills group for a *private*, and its own notes
     recorded that as a trap.
     """
+    return _brought_into_line(
+        lambda: catalogs.refresh(refreshing, _out_loud, _dependency_catalog))
+
+
+def required_settled(refreshing: Optional[catalogs.Fetching] = None) -> List[str]:
+    """Place the catalogs this release requires and bring every grant into line with them.
+
+    For the settle of a release that has just landed. The sweep after an update runs in the release
+    being replaced, so without this an install carried from 0.61 would keep depending on the
+    catalog that release named and keep a link to a skill this release no longer ships. Answers
+    the sentences a caller has to print, like `refreshed`, and never fails the caller.
+    """
+    return _brought_into_line(lambda: catalogs.required(refreshing, _out_loud))
+
+
+def _brought_into_line(checked: Callable[[], List[catalogs.Refreshed]]) -> List[str]:
+    """Run one catalog check, then take away and remake the grants it moved, and report."""
     said: List[str] = []
     try:
-        outcomes = catalogs.refresh(refreshing, _out_loud)
+        outcomes = checked()
     except TROUBLE as why:
         return [f"the skill catalogs could not be checked: {why}",
                 "rundesk skills catalogs says what is installed"]
@@ -205,14 +227,22 @@ def _retired_and_remade(outcomes: List[catalogs.Refreshed], said: List[str]) -> 
     return said
 
 
-def _listed(agent: Optional[str]) -> int:
+def _listed(agent: Optional[str], as_json: bool = False) -> int:
     """Every skill this install has, or the ones one agent holds."""
     if agent is not None:
-        return _held_by(agent)
+        return _held_by(agent, as_json)
     try:
         every = library.every()
     except TROUBLE as why:
         return _failed(str(why))
+
+    if as_json:
+        print_json({"skills": [{
+            "catalog": one.catalog,
+            "name": one.name,
+            "agents": sorted(_agents_holding(one.catalog, one.name)),
+        } for one in every]})
+        return OK
 
     print(f"skills in {library.where()}")
     if not every:
@@ -224,7 +254,7 @@ def _listed(agent: Optional[str]) -> int:
     return OK
 
 
-def _held_by(agent: str) -> int:
+def _held_by(agent: str, as_json: bool = False) -> int:
     """What one agent holds, and what each of those needs."""
     if agent not in directory.known():
         return _failed(f"there is no agent called {agent}",
@@ -234,6 +264,10 @@ def _held_by(agent: str) -> int:
     except TROUBLE as why:
         return _failed(str(why))
 
+    if as_json:
+        print_json({"agent": agent, "skills": [_json_grant(one) for one in held]})
+        return OK
+
     print(f"skills granted to {agent} in {grants.where(agent)}")
     if not held:
         print("        none yet — give it one with: "
@@ -242,6 +276,23 @@ def _held_by(agent: str) -> int:
     as_table(("SKILL", "FROM", "NEEDS", "STANDING"),
              [(one.name, _from(one), _counted(one), _how(one)) for one in held])
     return OK
+
+
+def _json_grant(grant: grants.Grant) -> Dict[str, Any]:
+    """One grant with the same standing the human listing reads from doctor."""
+    finding = doctor.of(grant)
+    try:
+        required_values: Optional[int] = len(needs.declared(grant.at))
+    except needs.Refused:
+        required_values = None
+    return {
+        "name": grant.name,
+        "catalog": grant.catalog or None,
+        "skill": grant.skill or None,
+        "aliased": grant.copied,
+        "required_values": required_values,
+        "standing": {"verdict": finding.verdict, "description": finding.said},
+    }
 
 
 def _catalogs() -> int:
@@ -256,7 +307,7 @@ def _catalogs() -> int:
         print("        none yet — install one with: rundesk skills install <repository>")
         return OK
     as_table(("CATALOG", "VERSION", "SKILLS", "SOURCE"),
-             [(one.name, one.manifest.version, str(len(library.found(library.inside(one.name)))),
+             [(one.name, one.manifest.version, str(len(library.index_of(one.name))),
                _came_from(one)) for one in every])
     return OK
 
@@ -296,8 +347,9 @@ def _would_install(coming: catalogs.Coming) -> int:
     print(f"install: this would install {manifest.name} {manifest.version} from {coming.source}",
           file=sys.stderr)
     print(f"        about    {manifest.description}", file=sys.stderr)
+    standing = library.indexed(coming.at).skills
     for name in coming.skills:
-        wanted = _wanted_by(coming.at / library.INSIDE / name)
+        wanted = _wanted_by(standing[name])
         print(f"        skill    {name}{wanted}", file=sys.stderr)
     print("        none of its skills would be granted to anybody.", file=sys.stderr)
     print("        nothing was installed. To go ahead:", file=sys.stderr)
@@ -307,6 +359,8 @@ def _would_install(coming: catalogs.Coming) -> int:
 
 def _updated(name: str, confirm: bool, fetching: Optional[catalogs.Fetching]) -> int:
     """Check a catalog against where it came from, or say what checking it would change."""
+    if library.is_team(name):
+        return _failed(f"{name} declares a team — update it with: rundesk teams update {name}")
     if not confirm:
         return _would_update(name, fetching)
     try:
@@ -314,7 +368,7 @@ def _updated(name: str, confirm: bool, fetching: Optional[catalogs.Fetching]) ->
         # back, and `catalogs.update` says those same facts through `saying` for the sweep in
         # `refreshed`, which has no other voice. Handed both, one `rundesk skills update` said the
         # outcome twice — once indented and once not.
-        did = catalogs.update(name, fetching)
+        did = catalogs.update(name, fetching, validating=_dependency_catalog)
     except TROUBLE as why:
         return _failed(str(why))
 
@@ -373,7 +427,7 @@ def _would_update(name: str, fetching: Optional[catalogs.Fetching]) -> int:
         settled = library.read(name)
         if settled.provenance is None or not catalogs.may_be_fetched(name):
             return _failed(f"{name} is not fetched from anywhere, so there is nothing to check")
-        holding = library.found(library.inside(name))
+        holding = list(library.index_of(name))
         with catalogs.brought(settled.provenance.source, settled.provenance.etag,
                               fetching) as coming:
             # **Asked of `catalogs.brings_a_change` rather than worked out here**, so a preview
@@ -385,6 +439,7 @@ def _would_update(name: str, fetching: Optional[catalogs.Fetching]) -> int:
                 print(f"update: {name} {settled.manifest.version} is up to date — nothing would "
                       "change", file=sys.stderr)
             elif coming.manifest is not None:
+                _dependency_catalog(coming.at, coming.manifest)
                 # **Says the tree would be replaced, and names a version movement only when there
                 # is one.** What is on the far end is authoritative whether its version moved or
                 # not, so a catalog whose author edited a skill without bumping a number is one this
@@ -419,6 +474,9 @@ def _removed(name: str, confirm: bool) -> int:
     except TROUBLE as why:
         return _failed(str(why))
 
+    if library.is_team(name):
+        return _failed(f"{name} declares a team and cannot be removed through skills")
+
     stays = catalogs.what_stays(name)
     if stays:
         # Refused before `--confirm` is even looked at. A catalog that cannot be removed cannot be
@@ -426,7 +484,16 @@ def _removed(name: str, confirm: bool) -> int:
         # refused is a worse answer than refusing now.
         return _failed(stays)
 
-    holding = library.found(library.inside(name))
+    try:
+        dependents = team_catalogs.dependents(name)
+    except (team_catalogs.Refused, library.Refused, OSError) as why:
+        return _failed(f"installed team dependencies could not be checked ({why})")
+    if dependents:
+        return _failed(f"{name} is required by installed teams: "
+                       f"{', '.join(sorted(dependents))} — update those team declarations before "
+                       "removing it")
+
+    holding = list(library.index_of(name))
     if not confirm:
         return _would_remove(name, settled, holding)
     try:
@@ -440,6 +507,23 @@ def _removed(name: str, confirm: bool) -> int:
     for agent in sorted(lost):
         print(f"        {agent} no longer holds {', '.join(lost[agent])}")
     return OK
+
+
+def _dependency_catalog(at: Path, manifest: library.Manifest) -> None:
+    """Refuse a replacement that would strand a skill required by an installed team."""
+    try:
+        dependents = team_catalogs.dependents(manifest.name)
+    except (team_catalogs.Refused, library.Refused, OSError) as why:
+        raise catalogs.Refused(f"installed team dependencies could not be checked ({why})") from why
+    available = set(library.indexed(at).skills)
+    missing = {team: [skill for skill in skills if skill not in available]
+               for team, skills in dependents.items()}
+    missing = {team: skills for team, skills in missing.items() if skills}
+    if missing:
+        details = "; ".join(f"{team}: {', '.join(skills)}"
+                            for team, skills in sorted(missing.items()))
+        raise catalogs.Refused(
+            f"{manifest.name} cannot retire skills required by installed teams ({details})")
 
 
 def _would_remove(name: str, settled: library.Catalog, holding: List[str]) -> int:

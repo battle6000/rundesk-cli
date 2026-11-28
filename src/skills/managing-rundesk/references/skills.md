@@ -49,6 +49,10 @@ Check `skills catalogs` first. If the requested capability is absent, preview th
 Treat the unconfirmed preview as authoritative for the catalog's current skills. Add `--confirm`
 only after its source, name, and skills match the request.
 
+An agent turn may run the confirmed command when the owner authorized that effect and its configured
+tool access can invoke Rundesk. The turn environment grants no authority by itself; the ordinary
+preview, confirmation, validation, and locking guards still apply.
+
 The `desk-cli` catalog installs the agent instructions; it does not install the `desk` binary.
 Follow that repository's README to install or update the executable separately, and verify
 `desk --version` before granting its skill:
@@ -87,9 +91,15 @@ skill can reach every profile configured for it.
   source of truth: update replaces installed catalog content, including local edits to that fetched
   copy.
 - Removing a catalog also revokes grants pointing into it. Save a backup and inspect the preview.
-- The shipped `rundesk` catalog and required `rundesk-skills` catalog cannot be removed. Rundesk
-  never replaces or removes the owner's `local` catalog.
+- The shipped `rundesk` catalog and required `skills` catalog cannot be removed. Rundesk
+  never replaces or removes the owner's `local` catalog. `rundesk-skills`, required before 0.62,
+  is an ordinary catalog that `skills remove` may take.
+- `managing-github` is granted from `skills/managing-github`; the shipped catalog no longer holds it.
 - Revoking a skill removes the agent's presentation, not the library copy or stored profiles.
+- Rundesk manages the bundled `delegating-work` grant with outbound delegation scope: new agents and
+  agents configured for an exact or unrestricted scope hold it; `--delegate-to-none` removes the
+  bundled grant but leaves an owner-managed entry of the same name alone. Do not manually grant it
+  back to an inbound-only specialist.
 - Every agent granted a skill can reach every configured profile for it. Profiles choose coherent
   account value sets; they are not per-agent access control and never fall back to default values.
 - `forget` empties values for only the selected skill account. It requires preview and `--confirm`.

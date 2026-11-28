@@ -18,14 +18,14 @@ import unittest
 from unittest import mock
 
 import support
-from rundesk.agents import directory, records
-from rundesk.channels import arriving
+from rundesk.agents import directory, migration, records
+from rundesk.channels import answer_keys, arriving
 from rundesk.commands import agents as agents_command
 from rundesk.commands import automatic_updates
 from rundesk.core import paths
 from rundesk.exits import OK
 from rundesk.providers import accounts, adapters, instructions, kept, protocol, turns
-from rundesk.utils import locking
+from rundesk.utils import lines, locking
 
 PATIENCE = 15.0
 
@@ -53,6 +53,18 @@ class WithAnAgent(support.Isolated):
 
 
 class ATurnThatAnswers(WithAnAgent):
+    def test_team_state_is_reconciled_before_turn_admission(self):
+        with mock.patch.object(turns.team_reconcile, "current",
+                               wraps=turns.team_reconcile.current) as current:
+            self.run_turn()
+        current.assert_called_once_with("ava")
+
+    def test_a_team_reconciliation_refusal_stops_turn_admission(self):
+        with mock.patch.object(turns.team_reconcile, "current",
+                               side_effect=turns.team_reconcile.Refused("team state drift")):
+            with self.assertRaisesRegex(turns.NotRunnable, "team state drift"):
+                self.run_turn()
+
     def test_it_is_recorded_as_done_and_says_what_the_brain_said(self):
         got = self.run_turn()
         self.assertEqual(got.turn_status, kept.DONE)
@@ -136,7 +148,11 @@ class ATurnThatAnswers(WithAnAgent):
         self.assertEqual(row["model_name"], "a-stand-in-1")
 
     def test_a_brain_that_names_no_model_does_not_erase_the_one_that_was_asked_for(self):
-        """A quiet brain must not take the record of what was asked for away with it."""
+        """A quiet brain must not take the record of what was asked for away with it.
+
+        `model_name` is the best-known answer and stays that: what the brain reported when it
+        reported one, and what the turn was admitted with when it did not.
+        """
         self.a_stand_in_told(self.agent, say_nothing_and_finish=True)
         got = self.run_turn(self.asking(model_name="something-particular"))
         self.assertEqual(kept.get_turn("ava", got.turn)["model_name"], "something-particular")
@@ -212,7 +228,8 @@ class WhatWasSentIsProvableAfterwards(WithAnAgent):
         first = kept.list_turn_records("ava", got.turn)[0]
         self.assertEqual(first["record_type"], turns.INSTRUCTIONS)
         said = json.loads(first["event_data"])
-        self.assertEqual([one["name"] for one in said["layers"]], ["core", "situation"])
+        self.assertEqual([one["name"] for one in said["layers"]],
+                         ["core", "situation", "rules", "completion"])
         self.assertEqual("", said["team"])
 
     def test_team_state_is_not_read_when_a_named_handoff_cannot_be_used(self):
@@ -230,16 +247,15 @@ class WhatWasSentIsProvableAfterwards(WithAnAgent):
                 self.assertNotIn("agents", [one["name"] for one in said["layers"]])
                 self.assertEqual("", said["team"])
 
-    def test_a_scheduled_work_turn_records_the_team_it_was_shown(self):
-        listed = "- **bob** — verifies releases · skills: reviewing-code"
-        with mock.patch.object(turns.team, "for_agent", return_value=listed) as looked:
+    def test_a_scheduled_work_turn_does_not_read_or_record_a_team(self):
+        with mock.patch.object(
+                turns.team, "for_agent", side_effect=AssertionError("team was inspected")):
             got = self.run_turn(self.asking(situation=instructions.SCHEDULE_TO_AGENT,
                                             schedule_name="nightly"))
-        looked.assert_called_once_with("ava")
         record = kept.list_turn_records("ava", got.turn)[0]
         said = json.loads(record["event_data"])
-        self.assertIn("agents", [one["name"] for one in said["layers"]])
-        self.assertEqual(listed, said["team"])
+        self.assertNotIn("agents", [one["name"] for one in said["layers"]])
+        self.assertEqual("", said["team"])
 
     def test_a_person_facing_work_turn_records_the_team_it_was_shown(self):
         listed = "- **bob** — verifies releases · skills: reviewing-code"
@@ -262,19 +278,29 @@ class WhatWasSentIsProvableAfterwards(WithAnAgent):
                 provider_name=support.A_STAND_IN, model_name="scoped-model")
 
         self.assertTrue(stopped)
+        self.assertEqual((False, (landed.message,)), (stopped.live, stopped.settled),
+                         "a caller cannot tell what became terminal from what it asked for")
         recorded = kept.list_turns(self.agent)[0]
         self.assertEqual(kept.STOPPED, recorded["turn_status"])
         self.assertEqual(protocol.CANCELLED, recorded["failure_code"])
-        self.assertEqual((support.A_STAND_IN, "scoped-model"),
-                         (recorded["provider_name"], recorded["model_name"]))
+        self.assertEqual((support.A_STAND_IN, "scoped-model", "scoped-model"),
+                         (recorded["provider_name"], recorded["model_name"],
+                          recorded["admitted_model_name"]))
+        self.assertIsNone(recorded["reported_model_name"], "no brain ran, so none reported one")
         self.assertEqual(recorded["id"], arriving.turn_for_message(
             self.agent, landed.conversation, landed.message))
         self.assertEqual(before, configuration_bytes(self.agent))
 
     def test_a_delegation_stop_reaches_a_live_turn(self):
         with turns._stoppable(self.agent, 71) as active:
-            self.assertTrue(turns.stop_or_settle_pending(self.agent, 71, ()))
+            reached = turns.stop_or_settle_pending(self.agent, 71, ())
+            self.assertTrue(reached)
             self.assertTrue(active.asked)
+
+        # A live turn settles and marks itself, so naming no message is the answer rather than an
+        # omission: a caller that read this as "these ids became terminal" would mark rows that are
+        # still pending behind the turn it just stopped.
+        self.assertEqual((True, ()), (reached.live, reached.settled))
 
     def test_what_was_asked_is_written_before_the_brain_is_started(self):
         got = self.run_turn()
@@ -390,6 +416,58 @@ class OneTurnAtATimeInOneConversation(WithAnAgent):
             self.assertEqual(turns.run(two).turn_status, kept.DONE)
 
 
+class StoppingWhileATurnIsStillBeingAdmitted(WithAnAgent):
+    """The window between the conversation claim and the turn published against it.
+
+    A turn takes the claim first and publishes itself as one this process can end a moment later,
+    with a durable admission decision able to sit between the two. A stop arriving in there reached
+    nothing at all: the turn published itself with nothing asked of it and ran to the end, after the
+    person had already been answered.
+    """
+
+    def test_a_stop_between_the_claim_and_the_turn_is_carried_by_that_turn(self):
+        landed = arriving.recorded(self.agent, "discord", "ops", "2207", "please look", "8841")
+        with turns.claiming(self.agent, landed.conversation):
+            self.assertTrue(turns.busy(self.agent, landed.conversation),
+                            "the claim this stop has to reach was never taken")
+
+            reached = turns.stop_or_settle_pending(
+                self.agent, landed.conversation, (landed.message,))
+
+            self.assertEqual((True, ()), (reached.live, reached.settled),
+                             "the stop reached nothing while a turn was being admitted")
+            self.assertEqual([], kept.list_turns(self.agent),
+                             "a stopped turn was invented beside the one being admitted")
+            self.assertIsNone(arriving.turn_for_message(
+                self.agent, landed.conversation, landed.message),
+                "a message the turn being admitted will take was settled by the stop")
+            with turns._stoppable(self.agent, landed.conversation) as ours:
+                self.assertTrue(ours.asked,
+                                "the turn published under a stopped claim was never asked to end")
+
+    def test_a_stop_no_turn_ever_came_of_does_not_end_the_next_turn_here(self):
+        """The stop lives on the claim, so it goes when the claim does. A claim that never published
+        a turn — admission refused under it — must not hand its stop to whatever claims next."""
+        with turns.claiming(self.agent, 71):
+            self.assertTrue(turns.stop(self.agent, 71))
+
+        with turns.claiming(self.agent, 71), turns._stoppable(self.agent, 71) as ours:
+            self.assertFalse(ours.asked, "a stop outlived the claim it was left on")
+
+    def test_a_stop_after_the_turn_ended_but_before_its_claim_left_is_not_live(self):
+        """Once the published turn ends, its outer kernel claim may still be held for a moment.
+        That gap is no longer a turn this process can stop and must not earn a stopped answer."""
+        with turns.claiming(self.agent, 71):
+            with turns._stoppable(self.agent, 71):
+                pass
+
+            self.assertTrue(turns.busy(self.agent, 71),
+                            "the claim was not held across the post-turn gap")
+            reached = turns.stop_or_settle_pending(self.agent, 71, ())
+            self.assertEqual((False, ()), (reached.live, reached.settled),
+                             "a turn that already ended was reported as stopped")
+
+
 class WhenTheBrainDoesNotAnswer(WithAnAgent):
     def test_a_turn_that_produced_nothing_is_not_a_turn_that_worked(self):
         """Measured on a live gateway: `done ok:true`, four zero counters, fourteen milliseconds and
@@ -451,6 +529,142 @@ class WhenTheBrainDoesNotAnswer(WithAnAgent):
                                           model_name="scoped-model"))
 
                 self.assertEqual(before, configuration_bytes(self.agent))
+
+
+class TheModelAskedForAndTheModelThatAnswered(WithAnAgent):
+    """**Two facts, and one column that held whichever of them arrived last.**
+
+    An ordinary turn hands the agent's configured model to the adapter and recorded `NULL`, so a
+    ledger asked which model an agent runs on could not say. A turn that asked for one and was
+    answered by another had the asked-for value overwritten at settlement. Both directions were
+    measured; each lost the half the other kept.
+
+    `model_name` goes on being the best-known answer, so nothing reading it has to be changed to go
+    on being right. What is new is that neither fact is inferred from it any more.
+    """
+
+    def test_the_configured_model_a_turn_was_admitted_with_is_recorded(self):
+        """Measured: an agent with a configured model ran a turn on it and the ledger said none."""
+        records.stated(directory.records("ava"), {"model_name": "configured-model"})
+        self.a_stand_in_told(self.agent, say_nothing_and_finish=True)
+
+        row = kept.get_turn("ava", self.run_turn().turn)
+
+        self.assertEqual("configured-model", row["admitted_model_name"])
+        self.assertIsNone(row["reported_model_name"])
+        self.assertEqual("configured-model", row["model_name"])
+
+    def test_a_brain_naming_another_model_does_not_erase_what_was_asked_for(self):
+        row = kept.get_turn("ava", self.run_turn(self.asking(model_name="requested-model")).turn)
+        self.assertEqual(("requested-model", "a-stand-in-1", "a-stand-in-1"),
+                         (row["admitted_model_name"], row["reported_model_name"],
+                          row["model_name"]))
+
+    def test_a_brain_that_reported_no_model_is_not_a_brain_that_reported_this_one(self):
+        self.a_stand_in_told(self.agent, say_nothing_and_finish=True)
+
+        got = self.run_turn(self.asking(model_name="something-particular"))
+
+        row = kept.get_turn("ava", got.turn)
+        self.assertEqual("something-particular", row["admitted_model_name"])
+        self.assertIsNone(row["reported_model_name"])
+
+    def test_a_turn_that_selected_none_records_none_and_still_says_which_answered(self):
+        row = kept.get_turn("ava", self.run_turn().turn)
+        self.assertIsNone(row["admitted_model_name"])
+        self.assertEqual("a-stand-in-1", row["reported_model_name"])
+
+    def test_an_override_without_a_model_records_that_none_was_selected(self):
+        """The configured model is not the target's when a provider was named for this turn."""
+        records.stated(directory.records("ava"), {"model_name": "configured-model"})
+
+        got = self.run_turn(self.asking(provider_name=support.A_STAND_IN))
+
+        self.assertIsNone(kept.get_turn("ava", got.turn)["admitted_model_name"])
+
+    def test_every_turn_this_release_admits_says_that_it_kept_the_two_apart(self):
+        """**The marker, not the emptiness.** A turn that selected nothing and was told nothing is
+        empty in exactly the way a row from an older release is, so the row says which it is."""
+        self.a_stand_in_told(self.agent, say_nothing_and_finish=True)
+
+        got = self.run_turn()
+
+        row = kept.get_turn("ava", got.turn)
+        self.assertEqual(1, row["model_provenance_kept"])
+        self.assertEqual((None, None, None),
+                         (row["admitted_model_name"], row["reported_model_name"],
+                          row["model_name"]))
+
+    def test_the_model_that_answered_is_read_off_the_marker_and_not_off_the_old_column(self):
+        """What a settled turn's usage says it ran on is the brain's answer, never the request."""
+        self.a_stand_in_told(self.agent, say_nothing_and_finish=True)
+
+        got = self.run_turn(self.asking(model_name="asked-for-this"))
+
+        row = kept.get_turn("ava", got.turn)
+        self.assertEqual("asked-for-this", row["model_name"])
+        self.assertIsNone(kept.model_that_answered(row))
+        self.assertIsNone(kept.usage_of_turn(row).model_name)
+
+    def test_a_turn_an_older_release_wrote_still_answers_with_the_column_it_has(self):
+        got = self.run_turn()
+        with records.writing(directory.records("ava")) as conn:
+            conn.execute("UPDATE turns SET model_provenance_kept = 0, admitted_model_name = NULL,"
+                         " reported_model_name = NULL, model_name = 'either-of-them'"
+                         " WHERE id = ?", (got.turn,))
+
+        row = kept.get_turn("ava", got.turn)
+
+        self.assertEqual("either-of-them", kept.model_that_answered(row))
+        self.assertEqual("either-of-them", kept.usage_of_turn(row).model_name)
+
+
+class AnAgentCarriedForwardOntoThisRelease(WithAnAgent):
+    """**A step that only ever runs against a brand new agent is a step nobody's data has been
+    through.** This one carries an agent back to before `0013` and then puts it through the whole
+    of a real turn: admitted, answered, settled, and counted."""
+
+    def back_to_before_the_step(self) -> None:
+        """This agent as it stood before `0013` — the columns gone, the trigger gone, unstamped."""
+        with records.writing(directory.records("ava")) as conn:
+            conn.execute("DROP TRIGGER IF EXISTS turn_records_after_insert")
+            for column in ("model_provenance_kept", "unsent_records",
+                           "reported_model_name", "admitted_model_name"):
+                conn.execute(f"ALTER TABLE turns DROP COLUMN {column}")
+            conn.execute("DELETE FROM migrations WHERE key >= ?",
+                         ("0013_the_models_a_turn_knows_and_the_counters_it_keeps",))
+        self.assertIsNone(migration.carry_one("ava"))
+
+    def test_a_turn_admitted_after_the_carry_keeps_both_models_and_counts_its_own_records(self):
+        records.stated(directory.records("ava"), {"model_name": "configured-model"})
+        self.back_to_before_the_step()
+
+        got = self.run_turn()
+
+        row = kept.get_turn("ava", got.turn)
+        self.assertEqual(1, row["model_provenance_kept"])
+        self.assertEqual(("configured-model", "a-stand-in-1"),
+                         (row["admitted_model_name"], row["reported_model_name"]))
+        self.assertEqual((0, 0, 0), (row["unknown_records"], row["lost_records"],
+                                     row["unsent_records"]))
+
+        kept.add_turn_record("ava", got.turn, turns.UNSENT, {"unsent_count": 1})
+
+        self.assertEqual(1, kept.get_turn("ava", got.turn)["unsent_records"])
+
+    def test_a_turn_taken_before_the_carry_keeps_its_one_column_and_claims_nothing(self):
+        before = self.run_turn()
+        with records.writing(directory.records("ava")) as conn:
+            conn.execute("UPDATE turns SET model_provenance_kept = 0, admitted_model_name = NULL,"
+                         " reported_model_name = NULL WHERE id = ?", (before.turn,))
+
+        self.back_to_before_the_step()
+
+        row = kept.get_turn("ava", before.turn)
+        self.assertEqual(0, row["model_provenance_kept"])
+        self.assertEqual("a-stand-in-1", row["model_name"])
+        self.assertEqual((None, None),
+                         (row["admitted_model_name"], row["reported_model_name"]))
 
 
 class WhatThisReleaseDidNotUnderstand(WithAnAgent):
@@ -666,6 +880,37 @@ class SayingSomethingIntoARunningTurn(WithAnAgent):
                 if one["record_type"] == turns.SENT]
         self.assertTrue(any(one.get("mid_turn") and one["text"] == "stop at five" for one in sent))
 
+    def test_a_turn_answering_with_a_messages_own_key_takes_no_word_from_another(self):
+        """Review finding 1: a follow-up said into it would be answered with the asker's access."""
+        self.a_stand_in_told(self.agent, steer=True, say_nothing_and_finish=True)
+        reachable = []
+        brain = turns._the_brain
+
+        def watched(*args, **kwargs):
+            reachable.append(args[8] if len(args) > 8 else kwargs.get("reachable"))
+            return brain(*args, **kwargs)
+
+        key = answer_keys.read({"env": "MAX_TOKEN", "value": "an-askers-key",
+                                "until": time.time() + 3600})
+        with mock.patch.object(turns, "_the_brain", side_effect=watched):
+            self.run_turn()
+            self.run_turn(self.asking(answer_key=key))
+        self.assertIsNotNone(reachable[0], "an ordinary steerable turn takes words")
+        self.assertIsNone(reachable[1])
+
+    def test_a_steerable_turn_answering_with_its_own_key_is_told_nothing_more_is_coming(self):
+        """It takes no word, and a steerable brain reads until its input closes: it must still end."""
+        self.a_stand_in_told(self.agent, steer=True)
+        key = answer_keys.read({"env": "MAX_TOKEN", "value": "an-askers-key",
+                                "until": time.time() + 3600})
+        finished = []
+        running = threading.Thread(
+            target=lambda: finished.append(self.run_turn(self.asking(answer_key=key))), daemon=True)
+        running.start()
+        running.join(PATIENCE)
+        self.assertFalse(running.is_alive(), "a keyed steerable turn waited for words for ever")
+        self.assertEqual(kept.DONE, finished[0].turn_status)
+
     def test_a_brain_that_cannot_be_steered_still_answers(self):
         got = self.run_turn(saying=["this will not reach it"])
         self.assertEqual(got.turn_status, kept.DONE)
@@ -688,6 +933,102 @@ class SayingSomethingIntoARunningTurn(WithAnAgent):
 
         self.assertLess(time.monotonic() - began, 3.0)
         self.assertEqual(kept.FAILED, got.turn_status)
+
+
+class WhatNeverArrivedAndWhatCouldNotBeSaid(WithAnAgent):
+    """**`LOST` is the adapter drifting, and a word rundesk could not deliver is not that.**
+
+    Both wore the same word and shared one permanent column, so an ordinary end-of-turn steering
+    race read as a provider moving underneath rundesk — the one signal in the product that says an
+    adapter and its brain have come apart.
+
+    And the summary was counted at settlement while the feeder that writes those records may still
+    be running, so what the ledger kept for ever depended on which of the two got there first.
+    """
+
+    def a_turn(self) -> int:
+        """One admitted row to write records against, without a brain behind it."""
+        landed = arriving.recorded("ava", "discord", "ops", "2207", "audit it")
+        return kept.add_turn("ava", {
+            "conversation_id": landed.conversation,
+            "provider_name": support.A_STAND_IN,
+            "access_mode": protocol.ACCESS_WORK,
+        })
+
+    def counted(self, turn: int, of_a_kind: str) -> int:
+        return sum(1 for one in kept.list_turn_records("ava", turn)
+                   if one["record_type"] == of_a_kind)
+
+    def a_word_held_until(self, released: threading.Event):
+        """A second word the feeder offers only once a case lets it go.
+
+        **No sleep decides this.** An attended caller owns its own iterator, so teardown joins the
+        feeder for a second and then leaves it be — which means the turn settles while this
+        generator is still blocked, and a case can prove the record that follows is later than the
+        summary rather than hoping a delay outran a thread.
+        """
+        def saying():
+            yield "stop at five"
+            released.wait(PATIENCE)
+            yield "and one more thing"
+        return saying()
+
+    def a_settled_turn_with_a_word_still_to_come(self, released: threading.Event):
+        """One turn, run to settled, with its feeder still holding a word nothing has taken."""
+        self.a_stand_in_told(self.agent, steer=True, finish_after_steers=1)
+        got = self.run_turn(saying=self.a_word_held_until(released))
+        settled = kept.get_turn("ava", got.turn)
+        self.assertNotEqual(kept.WORKING, settled["turn_status"],
+                            "the turn had not settled, so nothing here is about a late record")
+        self.assertEqual(0, self.counted(got.turn, turns.UNSENT),
+                         "the word was written before settlement, so this proves nothing")
+        return got, settled
+
+    def test_a_gap_in_what_the_brain_said_is_lost_and_never_unsent(self):
+        turn = self.a_turn()
+
+        turns._heard("ava", turn, lines.Gap(2, "it fell behind"), [], None)
+
+        row = kept.get_turn("ava", turn)
+        self.assertEqual((1, 0), (row["lost_records"], row["unsent_records"]))
+
+    def test_a_word_rundesk_could_not_deliver_is_unsent_and_never_lost(self):
+        released = threading.Event()
+        try:
+            got, _settled = self.a_settled_turn_with_a_word_still_to_come(released)
+            released.set()
+
+            self.assertTrue(support.waited_until(
+                lambda: self.counted(got.turn, turns.UNSENT) == 1, PATIENCE),
+                "the word that could not be said was not written down as unsent")
+            self.assertEqual(0, self.counted(got.turn, turns.LOST))
+        finally:
+            released.set()
+
+    def test_a_record_written_after_the_turn_settled_still_reaches_its_permanent_summary(self):
+        """The count the ledger keeps for ever is the records it actually has, whenever they land.
+
+        **The order is made rather than waited for.** The turn is settled and its summary is read
+        before the feeder is let go, so the record that follows is provably later than the number
+        that used to be final — the reproduction depended on a three-second delay outrunning a
+        thread, and a delay is a hope where an event is a proof.
+        """
+        released = threading.Event()
+        try:
+            got, settled = self.a_settled_turn_with_a_word_still_to_come(released)
+            self.assertEqual(0, settled["unsent_records"])
+
+            released.set()
+
+            self.assertTrue(support.waited_until(
+                lambda: self.counted(got.turn, turns.UNSENT) == 1, PATIENCE),
+                "the word that could not be said was never written down")
+            row = kept.get_turn("ava", got.turn)
+            self.assertEqual(self.counted(got.turn, turns.UNSENT), row["unsent_records"])
+            self.assertEqual(1, row["unsent_records"])
+            self.assertEqual((0, 0), (row["lost_records"], row["unknown_records"]))
+        finally:
+            released.set()
 
 
 class DurableGuidanceIntoARunningTurn(WithAnAgent):
@@ -828,9 +1169,9 @@ class DurableGuidanceIntoARunningTurn(WithAnAgent):
                 pending = arriving.messages("ava", landed.conversation)[-2:]
                 self.assertEqual([None, None], [one["turn_id"] for one in pending])
                 self.assertFalse(words.open)
-                lost = [one for one in kept.list_turn_records("ava", turn)
-                        if one["record_type"] == turns.LOST]
-                self.assertEqual(1, len(lost))
+                unsent = [one for one in kept.list_turn_records("ava", turn)
+                          if one["record_type"] == turns.UNSENT]
+                self.assertEqual(1, len(unsent))
 
     def test_a_duplicate_claim_is_refused_without_queueing_the_message_twice(self):
         landed, turn = self.admitted()

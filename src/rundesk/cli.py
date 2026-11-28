@@ -33,22 +33,31 @@ from rundesk.commands.env import register as register_env
 from rundesk.commands.gateways import Cycled, cmd_gateways
 from rundesk.commands.gateways import register as register_gateways
 from rundesk.commands.install import cmd_install
+from rundesk.commands.login import cmd_login
+from rundesk.commands.login import register as register_login
 from rundesk.commands.messages import cmd_messages
 from rundesk.commands.messages import register as register_messages
+from rundesk.commands.oauth import cmd_oauth
+from rundesk.commands.oauth import register as register_oauth
 from rundesk.commands.permissions import cmd_permissions
 from rundesk.commands.permissions import register as register_permissions
 from rundesk.commands.providers import cmd_providers
 from rundesk.commands.providers import register as register_providers
 from rundesk.commands.schedules import cmd_schedules
 from rundesk.commands.schedules import register as register_schedules
+from rundesk.commands.search import cmd_search
+from rundesk.commands.search import register as register_search
 from rundesk.commands.skills import cmd_skills
 from rundesk.commands.skills import register as register_skills
 from rundesk.commands.status import cmd_status
+from rundesk.commands.teams import cmd_teams
+from rundesk.commands.teams import register as register_teams
 from rundesk.commands.turns import cmd_turns
 from rundesk.commands.turns import register as register_turns
 from rundesk.commands.uninstall import cmd_uninstall
 from rundesk.commands.update import Fetching, cmd_update
 from rundesk.commands.version import cmd_version
+from rundesk.core import oauth
 from rundesk.exits import FAILED, OK
 from rundesk.gateways import job
 from rundesk.lifecycle import release
@@ -77,11 +86,14 @@ examples:
   rundesk channels              how each agent is reached, and how it reaches back
   rundesk channels add <agent> <adapter> --allow <id>
   rundesk channels doctor       what a channel cannot do, and exactly why
+  rundesk search <agent> <words>  look through the platforms an agent is connected to
   rundesk backups               the copies of what rundesk keeps for you
   rundesk backups save          copy what rundesk keeps, now
   rundesk env list              the values rundesk hands to what it talks to
+  rundesk login <provider>      connect a verified account in the browser
   rundesk skills                the skills this install has, and who holds which
   rundesk skills doctor         what an agent cannot use, and exactly why
+  rundesk teams                 the version-controlled teams on this install
   rundesk permissions           what this Mac lets rundesk do, as last checked
   rundesk permissions check     prove it now, and say what is still not allowed
   rundesk version               what version this is, and whether it is out of date
@@ -114,15 +126,19 @@ def build_parser() -> argparse.ArgumentParser:
     register_gateways(sub)
     register_backups(sub)
     register_env(sub)
+    register_login(sub)
     register_ask(sub)
     register_asked(sub)
     register_messages(sub)
+    register_search(sub)
     register_providers(sub)
     register_permissions(sub)
     register_turns(sub)
     register_schedules(sub)
     register_channels(sub)
     register_skills(sub)
+    register_teams(sub)
+    register_oauth(sub)
     _register_install(sub)
     _register_update(sub)
     _register_uninstall(sub)
@@ -130,7 +146,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _register_status(sub: Subcommands) -> None:
-    sub.add_parser("status", help="how rundesk itself is on this machine")
+    status = sub.add_parser("status", help="how rundesk itself is on this machine")
+    status.add_argument("--json", action="store_true",
+                        help="write one machine-readable JSON response")
 
 
 def _register_version(sub: Subcommands) -> None:
@@ -159,6 +177,8 @@ def _register_uninstall(sub: Subcommands) -> None:
                       help="required — removal does nothing without it")
     gone.add_argument("--purge", action="store_true",
                       help="also take the data rundesk kept — never the backups")
+    gone.add_argument("--root", metavar="<dir>", default=None,
+                      help="required with a confirmed purge; must match RUNDESK_HOME")
 
 
 def main(argv: Optional[List[str]] = None, asking: Optional[release.Asking] = None,
@@ -167,7 +187,9 @@ def main(argv: Optional[List[str]] = None, asking: Optional[release.Asking] = No
          refreshing: Optional[Refreshing] = None,
          building: Optional[Building] = None,
          reaching: Optional[Reaching] = None,
-         probing: Optional[Probing] = None) -> int:
+         probing: Optional[Probing] = None,
+         oauth_authorizing: Optional[oauth.Authorizing] = None,
+         oauth_posting: Optional[oauth.Posting] = None) -> int:
     """Parse what was typed and hand it to the one module that answers it.
 
     Bare `rundesk` describes what it can do and exits `0`: somebody who typed the command with no
@@ -208,7 +230,7 @@ def main(argv: Optional[List[str]] = None, asking: Optional[release.Asking] = No
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     try:
         return _the_verb(args, asking, fetching, supervising, refreshing, building, reaching,
-                         probing, parser)
+                         probing, parser, oauth_authorizing, oauth_posting)
     except KeyboardInterrupt:
         # **A stop is a normal way for a command to end, and it must read like one.** Every long
         # verb — a turn, a restore, an update — can be Ctrl-C'd or sent a `SIGTERM`, and both
@@ -225,7 +247,8 @@ def main(argv: Optional[List[str]] = None, asking: Optional[release.Asking] = No
 
 
 def _the_verb(args: argparse.Namespace, asking, fetching, supervising, refreshing, building,
-              reaching, probing, parser: argparse.ArgumentParser) -> int:
+              reaching, probing, parser: argparse.ArgumentParser, oauth_authorizing=None,
+              oauth_posting=None) -> int:
     """Which module answers what was typed. One `if` per verb, in the order `rundesk` lists them."""
     if args.command is None:
         parser.print_help()
@@ -242,12 +265,16 @@ def _the_verb(args: argparse.Namespace, asking, fetching, supervising, refreshin
         return cmd_backups(args, _gateways(supervising))
     if args.command == "env":
         return cmd_env(args)
+    if args.command == "login":
+        return cmd_login(args, oauth_authorizing)
     if args.command == "ask":
         return cmd_ask(args)
     if args.command == "asked":
         return cmd_asked(args)
     if args.command == "messages":
         return cmd_messages(args)
+    if args.command == "search":
+        return cmd_search(args, reaching)
     if args.command == "turns":
         return cmd_turns(args)
     if args.command == "permissions":
@@ -260,6 +287,10 @@ def _the_verb(args: argparse.Namespace, asking, fetching, supervising, refreshin
         return cmd_channels(args, reaching)
     if args.command == "skills":
         return cmd_skills(args, refreshing)
+    if args.command == "teams":
+        return cmd_teams(args, refreshing)
+    if args.command == "_oauth":
+        return cmd_oauth(args, oauth_authorizing, oauth_posting)
     if args.command == "version":
         return cmd_version(args, asking)
     if args.command == "install":
@@ -331,7 +362,7 @@ def offered(parser: argparse.ArgumentParser) -> List[str]:
     """
     for action in parser._actions:
         if isinstance(action, Subcommands):
-            return sorted(action.choices)
+            return sorted(name for name in action.choices if not name.startswith("_"))
     return []
 
 

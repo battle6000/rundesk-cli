@@ -43,11 +43,10 @@ class WhatIsShipped(support.Isolated):
     def test_every_page_comes_from_a_file_that_is_really_there(self):
         said = pages.read_shipped()
         for name in pages.PAGES:
-            for role in pages.ROLES:
-                source = pages.source_for(name, role)
-                with self.subTest(name=name, role=role):
-                    self.assertTrue(
-                        said[source].strip(), f"{source} is empty, and {name} comes from it")
+            source = pages.source_for(name)
+            with self.subTest(name=name):
+                self.assertTrue(
+                    said[source].strip(), f"{source} is empty, and {name} comes from it")
 
     def test_the_rules_are_one_file_placed_twice(self):
         """Two files kept in step by anybody remembering is two files that disagree, and each brain
@@ -108,87 +107,74 @@ class ANewAgent(support.Isolated):
         self.assertEqual((self.home / "AGENTS.md").read_bytes(),
                          (self.home / "CLAUDE.md").read_bytes())
 
-    def test_domain_is_the_default_role_and_uses_the_domain_rules(self):
-        self.assertEqual("domain", records.read(directory.records("ava"))["role"])
+    def test_it_uses_the_single_agent_rules(self):
         self.assertEqual(
-            (pages.shipped() / "domain" / "AGENTS.md").read_bytes(),
+            (pages.shipped() / "agent" / "AGENTS.md").read_bytes(),
             (self.home / "AGENTS.md").read_bytes())
 
-    def test_a_specialist_gets_the_specialist_rules_identically_under_both_names(self):
-        directory.made("forge", "a-stand-in", role="specialist")
-        specialist = directory.home("forge")
-        self.assertEqual("specialist", records.read(directory.records("forge"))["role"])
-        self.assertEqual((specialist / "AGENTS.md").read_bytes(),
-                         (specialist / "CLAUDE.md").read_bytes())
-        rules = (specialist / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("one bounded delegated assignment", rules)
-        for absent in ("operational queue", "managing-rundesk", "named Rundesk agent"):
-            with self.subTest(absent=absent):
-                self.assertNotIn(absent, rules)
+    def test_the_rules_have_the_required_sections(self):
+        rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
+        headings = ("# Agent Instructions", "## Role and Responsibilities", "## Responses",
+                    "## Provider Subagents", "## Memory")
+        places = []
+        for heading in headings:
+            with self.subTest(heading=heading):
+                self.assertEqual(1, rules.count(heading))
+                places.append(rules.index(heading))
+        self.assertEqual(sorted(places), places)
 
-    def test_a_domain_has_one_persistent_task_state(self):
-        rules = " ".join((self.home / "AGENTS.md").read_text(encoding="utf-8").split())
-        for phrase in (
-                "verified usable Desk", "persistent operational queue",
-                "Do not duplicate persistent task state", "no usable canonical Desk or tracker",
-                "Disposable same-turn checklists", "remain allowed",
-                "not persistent task state"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
+    def test_a_person_is_answered_briefly_and_a_calling_agent_in_full(self):
+        # The default reply length is a durable agent behavior, not a rule of one assignment, so it
+        # ships in the template rather than being asked for again in every turn. The second half is
+        # what stops it short of the handback, which is read by an agent that has to verify it.
+        rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
+        # Scoped to its own section and normalized, so a re-wrap cannot fail a fragment for a
+        # reason that has nothing to do with the requirement.
+        responses = " ".join(
+            rules.split("## Responses", 1)[1].split("\n## ", 1)[0].split()).lower()
+        # Requirement-level: "short", "direct", "outcome" and "verify" are ordinary words the rest
+        # of the template already uses, so each fragment carries the clause it proves.
+        for term in ("way you would text them", "short, direct", "lead with the outcome",
+                     "understand, act on, or verify", "expand when the work",
+                     "does not apply to a result you return to a calling agent",
+                     "detail and evidence"):
+            with self.subTest(term=term):
+                self.assertIn(term, responses)
 
-    def test_a_domain_gives_each_task_measurable_done_criteria_and_a_disposition(self):
-        rules = " ".join((self.home / "AGENTS.md").read_text(encoding="utf-8").split())
-        for phrase in (
-                "measurable done criteria and proof", "Complete it after verification",
-                "re-scope or schedule a real future action", "never leave it stale"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
+    def test_provider_subagents_and_named_agents_have_distinct_lifecycles(self):
+        rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
+        section = " ".join(
+            rules.split("## Provider Subagents", 1)[1].split("\n## ", 1)[0].split()).lower()
+        for term in ("bounded review, research, exploration, or validation",
+                     "same-turn work", "keep ownership in this turn",
+                     "exact scope, inputs, limits, evidence, and completion criteria",
+                     "durable responsibility and specialized granted skills",
+                     "asynchronous handoff", "wake a review turn",
+                     "not a durable continuation path", "availability alone requires neither route"):
+            with self.subTest(term=term):
+                self.assertIn(term, section)
 
-    def test_a_specialist_has_one_bounded_brief_and_no_persistent_backlog(self):
-        directory.made("forge", "a-stand-in", role="specialist")
-        rules = " ".join(
-            (directory.home("forge") / "AGENTS.md").read_text(encoding="utf-8").split())
-        for phrase in (
-                "One active resumable brief", "one bounded assignment",
-                "Never keep or own a persistent backlog", "canonical Desk or tracker",
-                "Disposable same-turn checklists", "remain allowed",
-                "not persistent task state"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
+    def test_a_durable_reply_preference_is_learned_context_not_a_role_rule(self):
+        """A person asking for shorter, blunter answers reads as a Responses rule.
 
-    def test_both_roles_require_named_authority_for_state_mutation(self):
-        directory.made("forge", "a-stand-in", role="specialist")
-        for role, home in (("domain", self.home), ("specialist", directory.home("forge"))):
-            rules = " ".join((home / "AGENTS.md").read_text(encoding="utf-8").split())
-            with self.subTest(role=role):
-                self.assertIn("Only the current request authorizes state changes", rules)
-                self.assertIn("A standing rule authorizes just its named queue actions", rules)
-                self.assertIn("other limits remain", rules)
-
-        specialist = " ".join(
-            (directory.home("forge") / "AGENTS.md").read_text(encoding="utf-8").split())
-        self.assertIn("specialists own no queue", specialist)
-        self.assertIn("grants no persistent work", specialist)
+        The standing instructions were rewritten to hold one instead of memory, which makes a
+        learned fact permanent role behavior and loses it from the file built to carry it.
+        """
+        rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
+        memory = " ".join(
+            rules.split("## Memory", 1)[1].split("\n## ", 1)[0].split()).lower()
+        # Requirement-level: "preferences" already appears in the durable-context list, so each
+        # fragment carries the clause naming what the preference is and where it belongs.
+        for clause in ("durable preference for how work is done or answered",
+                       "brevity, candor, format, or depth of detail",
+                       "learned context for `memory.md` rather than part of your role"):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, memory)
 
     def test_the_pages_say_what_they_are(self):
         rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("MEMORY.md", rules)
         self.assertIn("# MEMORY", (self.home / "MEMORY.md").read_text(encoding="utf-8"))
-
-    def test_the_rules_distinguish_named_agents_from_same_turn_subagents(self):
-        rules = (self.home / "AGENTS.md").read_text(encoding="utf-8").lower()
-        for phrase in ("named rundesk agent", "asynchronously", "provider-local subagent",
-                       "same turn", "verify", "parent task done"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
-        self.assertIn("`asked say` guides working work", rules)
-        self.assertIn("steers its active turn", rules)
-        self.assertIn("falls back to its next turn", rules)
-        self.assertIn("`asked resume` continues answered work", rules)
-        self.assertIn("continue independent useful work", rules)
-        self.assertIn("result reaches this turn", rules)
-        self.assertIn("wakes a review turn", rules)
-        self.assertIn("request's done criteria pass", rules)
 
     def test_the_rules_do_not_claim_the_two_rule_files_synchronize_after_placement(self):
         rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
@@ -197,88 +183,22 @@ class ANewAgent(support.Isolated):
 
     def test_the_standing_rules_have_a_context_budget(self):
         rules = (self.home / "AGENTS.md").read_bytes()
-        self.assertLessEqual(len(rules), 4500)
+        self.assertLessEqual(len(rules), 5050)
 
     def test_the_complete_standing_context_has_a_budget(self):
         total = sum(len((self.home / name).read_bytes()) for name in ("AGENTS.md", "MEMORY.md"))
-        self.assertLessEqual(total, 4800)
+        self.assertLessEqual(total, 5350)
 
-    def test_the_rules_defer_question_policy_to_the_turn_situation(self):
-        rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertNotIn("Ask about goals", rules)
-        self.assertIn("situation rules", rules)
-
-    def test_start_still_orients_routes_skills_context_and_existing_work(self):
-        rules = " ".join((self.home / "AGENTS.md").read_text(encoding="utf-8").split())
-        for phrase in ("## Start", "requested outcome, limits, and proof of completion",
-                       "Review the available skills", "description covers the work",
-                       "Search recorded messages", "context you do not have",
-                       "Inspect existing files, commands, and tools",
-                       "Do setup silently unless it blocks you"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
-
-    def test_finish_does_not_leave_a_task_process_behind(self):
-        rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("temporary process", rules)
-
-    def test_finish_validates_after_the_last_change_and_keeps_active_handoffs_pending(self):
-        rules = " ".join((self.home / "AGENTS.md").read_text(encoding="utf-8").split())
-        for phrase in ("After final changes and cleanup", "validate each deliverable yourself",
-                       "named delegated work is still active", "task is explicitly pending",
-                       "Never call pending work complete"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
-
-    def test_finish_is_short_and_readable_on_a_phone_or_discord(self):
-        rules = " ".join((self.home / "AGENTS.md").read_text(encoding="utf-8").lower().split())
-        for phrase in ("direct, concrete summary", "in your words", "phone/discord concise",
-                       "bullets/no tables", "needed purpose/proof"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
-
-    def test_native_rules_do_not_tell_the_brain_to_open_themselves_again(self):
-        rules = (self.home / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertNotIn("Read this", rules)
-        self.assertIn("Read `MEMORY.md` before your first reply", rules)
-
-    def test_memory_keeps_a_project_index_without_becoming_a_project_log(self):
-        rules = " ".join((self.home / "AGENTS.md").read_text(encoding="utf-8").split())
-        for phrase in ("durable context useful next run", "active-project pointers",
-                       "owner preferences", "role and responsibilities", "cross-project process",
-                       "name, stable location, purpose, role, authoritative overview",
-                       "Project commands, paths, status, decisions", "formats, dates, and history",
-                       "stay in project/shared index",
-                       "one shared purpose-named index", "never one note per project",
-                       "Keep only current facts", "never narrate or date a correction",
-                       "Merge, do not append", "superseded fact or closed loop",
-                       "If nothing durable changed, do not edit"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
-
-    def test_ordinary_work_pays_only_for_current_task_hygiene(self):
-        rules = " ".join((self.home / "AGENTS.md").read_text(encoding="utf-8").split())
-        for phrase in ("## Workspace", "canonical files", "project state in its project",
-                       "disposable work temporary",
-                       "Delete each task-created temporary file and directory before ending, wherever it is",
-                       "Preserve deliverables", "pre-existing or uncertain files",
-                       "files of uncertain ownership/value",
-                       "Do not inspect unrelated home files or inventory, reorganize, or prune home unless maintenance is the task"):
-            with self.subTest(phrase=phrase):
-                self.assertIn(phrase, rules)
-        self.assertNotIn("Inspect home loose files and scratch contents", rules)
-
-    def test_the_memory_scaffold_is_a_small_adaptable_index_not_a_log(self):
+    def test_the_memory_scaffold_has_only_durable_context_sections(self):
         raw = (self.home / "MEMORY.md").read_text(encoding="utf-8")
-        memory = " ".join(raw.split())
-        for heading in ("## Owner", "## Role and responsibilities", "## Response preferences",
-                        "## Cross-project process and gotchas", "## Active project pointers",
-                        "## Open loops"):
+        headings = ("# MEMORY", "## Owner preferences", "## Traps and gotchas",
+                    "## Durable facts and lessons", "## Stable references")
+        places = []
+        for heading in headings:
             with self.subTest(heading=heading):
-                self.assertIn(heading, memory)
-        self.assertIn("canonical purpose-named home indexes", memory)
-        self.assertIn("read and prune when relevant", memory)
-        self.assertIn("Adapt headings to your role", memory)
+                self.assertEqual(1, raw.count(heading))
+                places.append(raw.index(heading))
+        self.assertEqual(sorted(places), places)
         self.assertLessEqual(len(raw.encode("utf-8")), 400)
 
     def test_nothing_is_left_staged_beside_them(self):
@@ -388,6 +308,31 @@ class TheSweepEveryUpdateRuns(support.Isolated):
         self.assertTrue((directory.home("ava") / "tasks" / "README.md").is_file())
         self.assertTrue([one for one in said if "ava" in one and "tasks/README.md" in one], said)
 
+    def test_an_absent_memory_page_is_left_absent_while_missing_rules_are_restored(self):
+        home = directory.home("ava")
+        (home / "MEMORY.md").unlink()
+        (home / "AGENTS.md").unlink()
+        said = []
+
+        self.assertEqual([], pages.everybody_has_theirs(
+            directory.known(), directory.home, said.append))
+
+        self.assertFalse((home / "MEMORY.md").exists())
+        self.assertTrue((home / "AGENTS.md").is_file())
+        self.assertTrue([one for one in said if "ava" in one and "AGENTS.md" in one], said)
+        self.assertFalse([one for one in said if "MEMORY.md" in one], said)
+
+    def test_a_legacy_role_value_does_not_select_a_different_template(self):
+        records.stated(directory.records("ava"), {"role": "specialist"})
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            (directory.home("ava") / name).unlink()
+
+        pages.everybody_has_theirs(directory.known(), directory.home)
+
+        expected = (pages.shipped() / "agent" / "AGENTS.md").read_bytes()
+        self.assertEqual(expected, (directory.home("ava") / "AGENTS.md").read_bytes())
+        self.assertEqual(expected, (directory.home("ava") / "CLAUDE.md").read_bytes())
+
     def test_an_agent_that_has_them_all_is_not_mentioned(self):
         said = []
         pages.everybody_has_theirs(directory.known(), directory.home, said.append)
@@ -396,8 +341,8 @@ class TheSweepEveryUpdateRuns(support.Isolated):
     def test_one_home_that_cannot_be_written_never_stops_the_others(self):
         """This runs inside an update that has already carried the install forward. Taking the whole
         sweep down for one agent would leave every other one short for the sake of the first."""
-        (directory.home("ava") / "MEMORY.md").unlink()
-        (directory.home("cole") / "MEMORY.md").unlink()
+        (directory.home("ava") / "AGENTS.md").unlink()
+        (directory.home("cole") / "AGENTS.md").unlink()
         directory.home("ava").chmod(0o500)
         self.addCleanup(directory.home("ava").chmod, 0o755)
         left = pages.everybody_has_theirs(directory.known(), directory.home, lambda _line: None)

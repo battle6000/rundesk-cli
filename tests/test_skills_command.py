@@ -12,6 +12,7 @@ take it for done; and `doctor` exits non-zero when anything is wrong, so it can 
 Run directly: `python3 tests/test_skills_command.py`
 """
 
+import json
 import os
 import shutil
 import unittest
@@ -24,6 +25,7 @@ from fixtures_skills import a_published_catalog, a_skill
 import support
 from rundesk.agents import directory
 from rundesk.core import secrets
+from rundesk.providers import environment
 from rundesk.skills import catalogs, grants, library, needs
 from rundesk.utils import locking
 
@@ -76,6 +78,13 @@ class WhatAnEmptyInstallSays(Skills):
     def test_the_bare_verb_and_list_are_the_same_thing(self):
         self.assertEqual(self.rundesk("skills"), self.rundesk("skills", "list"))
 
+    def test_json_is_one_versioned_document_when_there_are_no_skills(self):
+        code, out, err = self.rundesk("skills", "--json")
+
+        self.assertEqual(0, code, err)
+        self.assertEqual({"schema_version": 1, "skills": []}, json.loads(out))
+        self.assertEqual(1, len(out.splitlines()))
+
     def test_catalogs_says_where_it_looked(self):
         code, out, _err = self.rundesk("skills", "catalogs")
         self.assertEqual(0, code)
@@ -106,6 +115,14 @@ class InstallingACatalog(Skills):
         self.assertEqual(0, code)
         self.assertIn("acme 1.0.0 installed", out)
         self.assertIn("granted  none", out)
+        self.assertEqual(["acme"], library.known())
+
+    def test_an_agent_turn_with_command_access_can_install_a_confirmed_catalog(self):
+        with mock.patch.dict("os.environ", {environment.AGENT: "alan", environment.RUN: "1"}):
+            code, out, err = self.rundesk(
+                "skills", "install", str(self.a_source()), "--confirm")
+        self.assertEqual(0, code, err)
+        self.assertIn("acme 1.0.0 installed", out)
         self.assertEqual(["acme"], library.known())
 
     def test_a_source_that_is_neither_a_directory_nor_a_repository_is_refused(self):
@@ -440,6 +457,51 @@ class ListingWhatAnAgentHolds(Skills):
         self.assertIn("writing-plans", out)
         self.assertIn("needs nothing", out)
         self.assertIn("BLOCKED", out)
+
+    def test_json_lists_the_library_and_its_grants_without_table_parsing(self):
+        self.rundesk("skills", "grant", "alan", "acme/writing-plans")
+
+        code, out, err = self.rundesk("skills", "list", "--json")
+
+        self.assertEqual(0, code, err)
+        said = json.loads(out)
+        self.assertEqual(1, said["schema_version"])
+        writing = next(one for one in said["skills"] if one["name"] == "writing-plans")
+        self.assertEqual("acme", writing["catalog"])
+        self.assertEqual(["alan"], writing["agents"])
+
+    def test_json_lists_one_agents_grant_and_standing(self):
+        self.rundesk("skills", "grant", "alan", "acme/writing-plans")
+
+        code, out, err = self.rundesk("skills", "list", "alan", "--json")
+
+        self.assertEqual(0, code, err)
+        said = json.loads(out)
+        self.assertEqual("alan", said["agent"])
+        self.assertEqual(1, len(said["skills"]))
+        skill = said["skills"][0]
+        self.assertEqual("writing-plans", skill["name"])
+        self.assertEqual("acme", skill["catalog"])
+        self.assertEqual(0, skill["required_values"])
+        self.assertEqual("READY", skill["standing"]["verdict"])
+
+    def test_json_reports_a_blocked_grant_and_what_it_still_needs(self):
+        # R-JSON-3. A grant with declared needs and nothing configured stands BLOCKED, and the
+        # document says so the way the table does, with the count of values it is waiting on.
+        self.rundesk("skills", "grant", "alan", "acme/jira")
+
+        code, out, err = self.rundesk("skills", "list", "alan", "--json")
+
+        self.assertEqual(0, code, err)
+        skill = json.loads(out)["skills"][0]
+        self.assertEqual("jira", skill["name"])
+        self.assertEqual("BLOCKED", skill["standing"]["verdict"])
+        self.assertGreater(skill["required_values"], 0)
+
+    def test_the_bare_verb_and_list_are_the_same_json_too(self):
+        self.rundesk("skills", "grant", "alan", "acme/writing-plans")
+        self.assertEqual(self.rundesk("skills", "--json"), self.rundesk("skills", "list", "--json"))
+        self.assertIn('"agents":["alan"]', self.rundesk("skills", "--json")[1])
 
     def test_the_whole_library_says_which_agents_hold_what(self):
         self.rundesk("skills", "grant", "alan", "acme/writing-plans")

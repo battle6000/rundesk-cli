@@ -306,6 +306,48 @@ def not_an_agent(name: str) -> str:
     return f"{name} is not an agent on this install"
 
 
+def known_as(said: str) -> str:
+    """The name this install keeps for the agent `said` means, or `said` unchanged when it keeps none.
+
+    **A name differing only by ASCII letter case is the same agent.** `Beacon` typed at a terminal
+    is the agent standing under `beacon`, and `taken` beside this is why that is safe to act on: it
+    refuses a second agent whose name differs from an existing one only by ASCII letter case, so at
+    most one agent can answer to such a spelling and resolving one is never a choice between two
+    identities.
+
+    **The fold is the one `taken` compares by**, and deliberately not a second opinion about what
+    makes two names the same. A looser rule here would resolve to an agent that rule had allowed to
+    stand beside another; a stricter one would refuse a spelling that rule has already treated as
+    taken.
+
+    **An exact name wins outright**, before anything is folded, so a directory made outside rundesk
+    — restored onto a volume that does tell two spellings apart, or made by hand — is reached by the
+    name it actually wears.
+
+    **Nothing is renamed and nothing is made.** This resolves a name onto an agent already standing;
+    the spelling an agent has is the one its owner chose at `made`, and no caller of this can change
+    it.
+
+    **Unknown comes back as it was typed**, so the refusal a caller writes underneath names what
+    somebody actually typed rather than a folded version of it, and a name nothing stands under
+    fails exactly as it did before. An agents directory nobody can read comes back the same way:
+    `not_an_agent` is where that becomes a sentence, and answering with a resolution here would be
+    this module guessing on top of a directory it could not read.
+    """
+    try:
+        there = known()
+    except OSError:
+        return said
+    if said in there:
+        return said
+    folded = said.lower()
+    standing = [one for one in there if one.lower() == folded]
+    # One, or nothing. Two means this install holds the pair `taken` refuses, which a restore or a
+    # hand-made directory can still produce where the volume tells them apart — and picking one of
+    # them is deciding whose agent somebody meant rather than resolving a name.
+    return standing[0] if len(standing) == 1 else said
+
+
 def taken(name: str) -> str:
     """Why this name may not be used for a new agent, or `""` when it may.
 
@@ -340,7 +382,7 @@ def taken(name: str) -> str:
     return ""
 
 
-def made(name: str, provider: str, describes: str = "", role: str = pages.DEFAULT_ROLE,
+def made(name: str, provider: str, describes: str = "", *,
          provider_alias: Optional[str] = None) -> Path:
     """Make an agent, and hand back the directory it stands in.
 
@@ -380,9 +422,6 @@ def made(name: str, provider: str, describes: str = "", role: str = pages.DEFAUL
     trouble = describes_trouble(describes or "")
     if trouble:
         raise Refused(trouble)
-    if role not in pages.ROLES:
-        raise Refused(f"role must be one of {', '.join(pages.ROLES)}, and was {role!r}")
-
     agents = paths.agents()
     agents.mkdir(parents=True, exist_ok=True)
     with locking.only_one(paths.lock(), "this install", locking.WHILE_A_DIRECTORY_MOVES):
@@ -392,10 +431,10 @@ def made(name: str, provider: str, describes: str = "", role: str = pages.DEFAUL
         trouble = taken(name)
         if trouble:
             raise Refused(trouble)
-        return _built(name, provider, describes or "", role, agents, migration, provider_alias)
+        return _built(name, provider, describes or "", agents, migration, provider_alias)
 
 
-def _built(name: str, provider: str, describes: str, role: str, agents: Path,
+def _built(name: str, provider: str, describes: str, agents: Path,
            migration: Any, provider_alias: Optional[str] = None) -> Path:
     """Build the agent under a staged name and rename it into place. Held by `made`'s lock."""
     building = files.incoming_of(agents / name)
@@ -416,7 +455,7 @@ def _built(name: str, provider: str, describes: str, role: str, agents: Path,
         # layer asks `pages.wanted` afterwards and says which are missing. An `OSError` is not
         # caught here: that is this staging failing to be written, and half a home is not an agent.
         try:
-            pages.place(building / HOME, name, role=role)
+            pages.place(building / HOME, name)
         except pages.Missing:
             pass
         (building / LOGS).mkdir()
@@ -436,7 +475,6 @@ def _built(name: str, provider: str, describes: str, role: str, agents: Path,
             said["provider_alias"] = provider_alias
         if describes.strip():
             said["describes"] = describes.strip()
-        said["role"] = role
         stated(building / RECORDS, said)
         at = agents / name
         os.replace(building, at)

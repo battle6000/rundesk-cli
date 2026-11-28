@@ -8,11 +8,15 @@ May depend on `lifecycle`, `core` and `utils`. Nothing in any of them may depend
 Columns are laid out by `utils.terminal`, so every listing in the product lines up the same way. What a
 value *says* is `as_written` below, and it is here rather than there on purpose: aligning columns is
 something any program does, and choosing the words this one speaks is not.
+
+`login` is the small public account surface. `oauth` is a hidden inherited-FD bridge used by
+integration processes; it never puts an access or refresh token in a terminal or process argument.
 """
 
 import argparse
+import json
 import sys
-from typing import Any
+from typing import Any, Dict
 
 from rundesk.exits import FAILED
 
@@ -25,6 +29,15 @@ from rundesk.exits import FAILED
 #:
 #: Stays here rather than in `utils` because it is argparse's, and argparse is this layer's alone.
 Subcommands = argparse._SubParsersAction
+
+#: The public machine-readable command response this release understands.
+JSON_SCHEMA = 1
+
+
+def print_json(values: Dict[str, Any]) -> None:
+    """Print one stable UTF-8 JSON document for a machine-readable command response."""
+    print(json.dumps({"schema_version": JSON_SCHEMA, **values}, ensure_ascii=False,
+                     sort_keys=True, separators=(",", ":")))
 
 
 def failed(saying: str, *and_so: str) -> int:

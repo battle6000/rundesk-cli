@@ -152,7 +152,8 @@ def for_turn(*, agent: str, home: Path, provider_home: Path, skills: Path, turn:
              resume: Optional[str] = None, settings: Optional[str] = None,
              preface: str = "", owners: Optional[Mapping[str, str]] = None,
              answering: Optional[str] = None, provider_alias: Optional[str] = None,
-             provider_account_home: Optional[Path] = None) -> Dict[str, str]:
+             provider_account_home: Optional[Path] = None,
+             answer_key: Optional[Tuple[str, str]] = None) -> Dict[str, str]:
     """Everything an adapter is told about this turn.
 
     Keyword-only throughout, and deliberately: this has thirteen things to say and a caller that got
@@ -161,6 +162,11 @@ def for_turn(*, agent: str, home: Path, provider_home: Path, skills: Path, turn:
 
     `owners` is the owner's own values, already produced. Handed in rather than read here because
     producing one may run somebody else's program, and this is called from inside a turn.
+
+    `answer_key` is `(name, value)`: a key good for answering this turn's one message, which a
+    channel handed over with it (see `channels.answer_keys`). **It stands over the owner's own value
+    under that name**, because that is the point of it — the agent's ordinary key, read by the same
+    name, becomes the asking person's for this one turn — and **never over a name rundesk decides**.
     """
     said = adapters.environment({
         CWD: str(home),
@@ -195,7 +201,12 @@ def for_turn(*, agent: str, home: Path, provider_home: Path, skills: Path, turn:
         if value:
             said[name] = value
     said["PATH"] = _reachable(said.get("PATH", ""))
-    return _also_the_owners(said, owners, tuple(name for name, _ in sometimes))
+    reserved = tuple(name for name, _ in sometimes)
+    decided = set(said) | set(reserved)
+    said = _also_the_owners(said, owners, reserved)
+    if answer_key is not None and answer_key[0] not in decided:
+        said[answer_key[0]] = answer_key[1]
+    return said
 
 
 def _reachable(inherited: str) -> str:
@@ -241,13 +252,28 @@ def _also_the_owners(said: Dict[str, str], owners: Optional[Mapping[str, str]],
 
 
 def owners_own() -> Dict[str, str]:
-    """Every value this install keeps, for handing to a turn. **Never printed, never logged.**
+    """Every ordinary value this install keeps, for a turn. **Never printed, never logged.**
 
-    **Every one of them, and not scoped per agent.** A channel names the secrets it may have,
+    **Two kinds of value are held back, and `secrets.withheld` is what says which.** The OAuth
+    broker's sealed document of refresh grants, and any OAuth app client ID or secret — the
+    `<PROVIDER>_OAUTH_CLIENT_ID` grammar, matched on the name rather than looked up in a catalog,
+    so it holds from the moment an owner places one and does not wait on a declaration being
+    installed. Between them they are the whole of what a person consented to; their one release
+    path is a short-lived access token, for one declared capability, down an anonymous socket the
+    asking process made. Exported here they would arrive in every turn's environment and that
+    socket would be decoration on a boundary already crossed.
+
+    The exclusion is narrow on purpose. It is about these values, not a claim that a brain under
+    `work` access is contained — it reads the owner's files, and the sealed store is one of them.
+    **On an install carried forward from before this release, a client already stored under one of
+    these names was handed to every turn**, so an owner who ran a brain they would not trust with
+    it should rotate that client in the provider's console rather than assume the upgrade undid it.
+
+    **Every other one of them, and not scoped per agent.** A channel names the secrets it may have,
     because it is a program reaching one platform on the owner's behalf; a brain under `work` access
     already reads the owner's files and runs their shell, so an allowlist here would be a boundary
     that is not one — the same values are on disk a moment later. Decided by the owner, recorded
-    here and in `docs/providers.md`, and said plainly rather than implied: an agent's brain can see
+    here and in `docs/extending/providers.md`, and said plainly rather than implied: an agent's brain can see
     every credential this install holds, including another provider's and a channel's.
 
     Produced once per turn by whoever admits it, and passed in — asking twice is two prompts in front
@@ -260,7 +286,7 @@ def owners_own() -> Dict[str, str]:
     """
     given = {}
     for name, held in secrets.kept().items():
-        if held.value is not None:
+        if held.value is not None and not secrets.withheld(name):
             given[name] = held.value
     return given
 

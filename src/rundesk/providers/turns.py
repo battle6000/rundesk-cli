@@ -59,7 +59,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from rundesk.agents import directory, records
-from rundesk.channels import arriving
+from rundesk.channels import answer_keys, arriving
 from rundesk.core import paths
 from rundesk.providers import (
     accounts,
@@ -72,6 +72,7 @@ from rundesk.providers import (
     team,
 )
 from rundesk.skills import grants
+from rundesk.teams import reconcile as team_reconcile
 from rundesk.utils import lines, locking, logs
 
 #: The one way finding a provider fails, named here so a caller has one thing to be ready for.
@@ -82,8 +83,18 @@ NotRunnable = adapters.NotRunnable
 SENT = "sent"
 INSTRUCTIONS = "instructions"
 ADMITTED = "admitted"
-LOST = "lost"
-UNKNOWN = "unknown"
+
+#: The three kinds a turn counts for ever, taken from `kept` because the columns they move are its
+#: and a word spelled twice is two words that come to disagree.
+#:
+#: **`LOST` and `UNSENT` are opposite directions and never one number.** `LOST` is a record the brain
+#: sent that never arrived — half of how a vendor moving underneath rundesk becomes visible — and
+#: `UNSENT` is a word rundesk could not put into the turn, which is an ordinary end-of-turn race and
+#: says nothing about the adapter at all. They shared a word and a column, so a person steering a
+#: turn that had just finished was told their adapter had drifted.
+LOST = kept.LOST
+UNKNOWN = kept.UNKNOWN
+UNSENT = kept.UNSENT
 
 #: What a turn that produced nothing is recorded as having gone wrong. Prose rather than one of the
 #: closed words, because **no brain classified this** — rundesk noticed it, and a word from that set
@@ -174,6 +185,10 @@ class Request(NamedTuple):
     expected_provider_alias: Optional[str] = None
     #: The alias admitted with an explicit provider, or ``None`` for its implicit default.
     provider_alias: Optional[str] = None
+    #: A key good for answering this turn's one inbound message, held in memory only — see
+    #: `channels.answer_keys`. Set in this turn's environment if it is still live when the turn
+    #: starts, and never written into anything the turn keeps.
+    answer_key: Optional[answer_keys.AnswerKey] = None
 
 
 class Outcome(NamedTuple):
@@ -183,6 +198,10 @@ class Outcome(NamedTuple):
     turn_status: str
     reply: str = ""
     last_thought: str = ""
+    #: Everything the brain said after its last tool call, as one answer. What a surface that shows
+    #: nothing until the end answers with — `last_thought` is the closing *thought* and this is the
+    #: closing *response*, and they differ whenever a brain finished several things after its work.
+    closing_response: str = ""
     failure_code: Optional[str] = None
     failure_message: Optional[str] = None
     usage: protocol.Usage = protocol.Usage()
@@ -214,6 +233,7 @@ class _TurnAdmission(NamedTuple):
     effective_model: Optional[str]
     can: Dict[str, Any]
     teammates: str
+    skill_names: str
     prompt: instructions.Prompt
     resume: Optional[str]
     began: float
@@ -233,7 +253,12 @@ def claiming(agent: str, conversation: int, waiting: bool = False) -> Iterator[i
 
     **The file itself is left alone.** A lock lives on the inode, so unlinking it hands the name away
     and lets the next claim lock a fresh inode while this one is still held.
+
+    **The claim is published to this process as it is taken**, before the admission barrier is let
+    go — so nothing can see this conversation as busy and then find nothing of ours to stop. That
+    is the window a turn published against the claim cannot cover on its own; see `Claim`.
     """
+    claim = Claim()
     with locking.only_one(paths.work_admission_lock(), guarding="admitting provider work"):
         at = adapters.lock_of(agent, conversation)
         at.parent.mkdir(parents=True, exist_ok=True)
@@ -245,12 +270,19 @@ def claiming(agent: str, conversation: int, waiting: bool = False) -> Iterator[i
                 if not locking.busy(why):
                     raise
                 raise Busy(f"something is already answering in conversation {conversation}") from why
+            with _running_lock:
+                _claimed[(agent, conversation)] = claim
         except BaseException:
             os.close(held)
             raise
     try:
         yield held
     finally:
+        # Taken out only if it is still ours, the same care `_stoppable` takes: a claim that ended
+        # while somebody was stopping it must not hand that stop to the next claim here.
+        with _running_lock:
+            if _claimed.get((agent, conversation)) is claim:
+                del _claimed[(agent, conversation)]
         os.close(held)
 
 
@@ -535,6 +567,32 @@ _running: Dict[tuple, Ours] = {}
 _running_lock = threading.Lock()
 
 
+class Claim:
+    """One conversation claim this process holds, and whether a stop reached it before its turn.
+
+    **The window `Ours` cannot cover.** A turn is published as ours the moment the claim is
+    taken — but "the moment" is two statements, and `run_if` puts a durable admission decision
+    between them. A stop arriving inside it found `_running` empty and went nowhere: the turn
+    published itself with nothing asked of it and ran to the end, while the person had already been
+    told either that it was stopped or that it was not something a conversation could stop. So the
+    stop is remembered against the claim, and the turn published against it carries it out — see
+    `_stoppable`.
+
+    It stays published until either the turn leaves `_stoppable` or a claim no turn came of ends.
+    The first boundary prevents a finished turn being reported as stopped; the second keeps a stop
+    left on an abandoned admission from ending the *next* turn in that conversation.
+    """
+
+    def __init__(self) -> None:
+        self.asked = False
+
+
+#: The conversation claims this process holds that may still publish a turn, by conversation. Under
+#: `_running_lock`, because which of the two a stop reaches has to be one decision rather than two
+#: with a gap between them.
+_claimed: Dict[tuple, Claim] = {}
+
+
 def stop(agent: str, conversation: int) -> bool:
     """End the turn running in this conversation. `False` when there was none of ours to end.
 
@@ -547,30 +605,66 @@ def stop(agent: str, conversation: int) -> bool:
     with no `done` on it, and `_became` reads that as a turn nobody could call finished — `STOPPED`,
     which is the word the surface renders as ✋. So the account of a stopped turn is written by the
     same code that writes every other one, and there is no second path that could disagree with it.
+
+    **A turn still being admitted is one of ours.** The claim exists before the turn published
+    against it does, and a stop that reached only the claim is left there for that turn to carry
+    out — see `Claim`.
     """
     with _running_lock:
         running = _running.get((agent, conversation))
-    if running is None:
-        return False
+        if running is None:
+            claim = _claimed.get((agent, conversation))
+            if claim is None:
+                return False
+            claim.asked = True
+            return True
     running.ends()
     return True
+
+
+class Stopped(NamedTuple):
+    """What one stop reached: a live turn, or the exact messages it settled instead.
+
+    **The two are not interchangeable and a caller has to tell them apart.** A live turn writes its
+    own outcome and marks its own message as it ends, and the pending rows around it stay pending —
+    while settling writes that outcome here, for exactly the ids this claimed. A caller that marked
+    what it *asked* to settle rather than what *was* settled would put a terminal mark on rows that
+    are still waiting for a turn, on the one path where the two differ: a turn published in the
+    moment between reading the pending rows and claiming the conversation.
+    """
+
+    #: A turn this process was running was asked to end. It settles itself.
+    live: bool = False
+    #: The exact durable message ids this associated with a stopped turn. Empty when none were.
+    settled: Tuple[int, ...] = ()
+
+    def __bool__(self) -> bool:
+        """Whether the stop reached anything at all — what a caller with nothing to mark asks."""
+        return self.live or bool(self.settled)
 
 
 def stop_or_settle_pending(agent: str, conversation: int,
                            inbound_messages: Tuple[int, ...],
                            provider_name: Optional[str] = None,
                            provider_alias: Optional[str] = None,
-                           model_name: Optional[str] = None) -> bool:
-    """Stop a live turn, or make an unstarted inbound delegation terminal without a provider.
+                           model_name: Optional[str] = None) -> Stopped:
+    """Stop a live turn, or make exact unstarted inbound messages terminal without a provider.
+
+    A delegated brief and a channel message both reach this: what has to be settled is the same
+    thing either way — durable rows a turn never admitted, which nothing else would ever settle.
 
     The conversation claim closes the race with the worker thread a previous gateway beat may have
-    spawned. If that worker owns the claim but has not published itself in `_running` yet, `Busy`
-    leaves the durable stop request for the next beat instead of inventing a second turn.
+    spawned. A worker of this process's that owns the claim without having published its turn yet is
+    still reached, through the claim itself (`Claim`), so the stop lands on the turn being admitted
+    rather than a second turn being invented beside it.
+
+    **Which of the two happened is the answer**, not a detail of it — see `Stopped`.
     """
     if stop(agent, conversation):
-        return True
-    if not inbound_messages:
-        return False
+        return Stopped(live=True)
+    claiming_messages = tuple(dict.fromkeys(int(one) for one in inbound_messages))
+    if not claiming_messages:
+        return Stopped()
     try:
         with claiming(agent, conversation):
             settled = records.read(directory.records(agent))
@@ -580,23 +674,29 @@ def stop_or_settle_pending(agent: str, conversation: int,
                                   else str(settled.get("provider_name") or "")),
                 "provider_alias": (provider_alias if provider_name is not None
                                    else settled.get("provider_alias")),
+                # No brain runs on this row, so nothing will ever report a model for it. What it was
+                # admitted with is the whole of what it can say.
                 "model_name": model_name,
+                "admitted_model_name": model_name,
                 "access_mode": protocol.ACCESS_WORK,
             })
             try:
-                arriving.handled_by_turn(agent, conversation, inbound_messages, turn)
+                arriving.handled_by_turn(agent, conversation, claiming_messages, turn)
                 kept.add_turn_record(
-                    agent, turn, ADMITTED, {"messages": list(inbound_messages)})
+                    agent, turn, ADMITTED, {"messages": list(claiming_messages)})
             finally:
                 kept.finish_turn(
                     agent, turn, kept.STOPPED,
                     {"failure_code": protocol.CANCELLED,
-                     "failure_message": "this delegated work was stopped before it began"})
-            return True
+                     "failure_message": "this work was stopped before it began"})
+            # Only reached when the claim above took every id, because it is all or nothing: what
+            # is named here is exactly what became terminal.
+            return Stopped(settled=claiming_messages)
     except Busy:
-        # `claiming` precedes `_stoppable` by only the publication window. Reach once more now; if
-        # it is still between those two points, the durable row makes the next beat retry.
-        return stop(agent, conversation)
+        # Somebody took the claim between the reach above and here. Reach once more: a claim of this
+        # process's hands the stop to the turn admitted under it, while a claim another process
+        # holds is not ours to end and the answer says exactly that.
+        return Stopped(live=stop(agent, conversation))
 
 
 @contextlib.contextmanager
@@ -606,17 +706,33 @@ def _stoppable(agent: str, conversation: int) -> Iterator[Ours]:
     Taken out in a `finally` and only if it is still ours, which is the same care `_reachable`
     takes: a turn that finished while somebody was pressing `/stop` must not have the *next* turn
     in that conversation stopped by an entry it left behind.
+
+    **A stop that arrived before this existed comes with the claim.** Publishing and reading that
+    are one decision under `_running_lock`, so a stop is either handed to this turn here or finds
+    it in `_running` — never neither. See `Claim`.
     """
     ours = Ours()
     with _running_lock:
+        claim = _claimed.get((agent, conversation))
         _running[(agent, conversation)] = ours
+        asked = claim is not None and claim.asked
+    if asked:
+        # A stop reached the claim this turn is being admitted under, before there was a turn to
+        # reach. Acted on now rather than lost: `Ours` holds it until there is a brain to signal,
+        # exactly as it does for a stop pressed while one is starting.
+        ours.ends()
     try:
         yield ours
     finally:
-        ours.reachability_known.set()
         with _running_lock:
             if _running.get((agent, conversation)) is ours:
                 del _running[(agent, conversation)]
+            # Retired with the published turn under the same lock, before the outer kernel claim is
+            # released. A stop in that remaining gap must not report a turn already settled as one
+            # it stopped. A claim that never published still leaves through `claiming`'s `finally`.
+            if claim is not None and _claimed.get((agent, conversation)) is claim:
+                del _claimed[(agent, conversation)]
+        ours.reachability_known.set()
         ours.ended.set()
 
 
@@ -755,7 +871,7 @@ def _held(request: Request, held: int, watching, saying,
     agent = request.agent
     admitted_turn = _admit(request)
     (_settled, provider_name, provider_alias, account_home, settings, effective_model, can,
-     teammates, prompt, resume, began, turn) = admitted_turn
+     teammates, skill_names, prompt, resume, began, turn) = admitted_turn
 
     with _settled_whatever_happens(agent, turn) as settling:
         arriving.handled_by_turn(agent, request.conversation, request.inbound_messages, turn)
@@ -768,9 +884,10 @@ def _held(request: Request, held: int, watching, saying,
         kept.add_turn_record(agent, turn, INSTRUCTIONS, {
             "sha256": prompt.sha256,
             "layers": [{"name": one.name, "bytes": one.bytes_used} for one in prompt.layers],
-            # The standing team is volatile. Keep the compact snapshot so a historical instruction
-            # view can recompose the words this turn actually saw.
+            # The standing team and skill grants are volatile. Keep compact snapshots so a
+            # historical instruction view can recompose the words this turn actually saw.
             "team": teammates,
+            "skill_names": skill_names,
         })
         raw = adapters.raw_of(agent, request.conversation)
         began_at = _how_big(raw)
@@ -781,14 +898,18 @@ def _held(request: Request, held: int, watching, saying,
             raw=raw, model=effective_model, resume=resume,
             settings=settings, answering=request.answering,
             preface=prompt.text, owners=environment.owners_own(),
-            provider_alias=provider_alias, provider_account_home=account_home)
+            provider_alias=provider_alias, provider_account_home=account_home,
+            answer_key=_live_key(request.answer_key))
         # **A turn nobody passed words to is still one a channel can speak into.** The words go
         # somewhere `also_say` can reach for exactly as long as this turn will read them.
+        # **Except a turn answering with one message's own key**: a word from any other message
+        # would be answered with that person's access, so such a turn takes none and the next
+        # message waits for a turn of its own (see `channels.answer_keys`).
         reachable = (Words(
             agent, request.conversation, turn,
             caller_agent=(request.caller_agent
                           if request.situation == instructions.AGENT_TO_AGENT else None))
-                     if can["steer"] and saying is None else None)
+                     if can["steer"] and saying is None and request.answer_key is None else None)
         if ours is not None:
             ours.can_reach(reachable)
         # A provider may invoke `rundesk messages` to recover context during this turn. SQLite's
@@ -808,10 +929,21 @@ def _held(request: Request, held: int, watching, saying,
     return settling.outcome
 
 
+def _live_key(key: Optional[answer_keys.AnswerKey]) -> Optional[Tuple[str, str]]:
+    """The key as the environment takes it, or `None` once it has run out while this turn waited."""
+    return (key.env, key.value) if key is not None and key.live() else None
+
+
 def _admit(request: Request) -> _TurnAdmission:
     """Resolve and record a turn without an account change crossing its admission boundary."""
     agent = request.agent
     with locking.only_one(paths.lock(), "this install"):
+        # A team-managed identity is made canonical at the last local boundary before its
+        # instructions and grants are read. This fetches nothing and executes no catalog code.
+        try:
+            team_reconcile.current(agent)
+        except team_reconcile.Refused as why:
+            raise NotRunnable(str(why)) from why
         # **Resolved before anything is written down.** A provider nothing stands behind is a turn
         # that cannot start, and a row claiming admission would record something that never was.
         settled = records.read(directory.records(agent))
@@ -836,12 +968,12 @@ def _admit(request: Request) -> _TurnAdmission:
         if provider_alias is not None and not can.get("account_aliases"):
             raise NotRunnable(f"the {provider_name} adapter does not support account aliases")
 
-        may_hand_off = (request.situation in (instructions.USER_TO_AGENT,
-                                              instructions.SCHEDULE_TO_AGENT)
+        may_hand_off = (request.situation == instructions.USER_TO_AGENT
                         and request.access_mode != protocol.ACCESS_READ)
         teammates = team.for_agent(agent) if may_hand_off else ""
+        skill_names = _skill_names(agent)
         prompt = instructions.build(situation=request.situation,
-                                    variables=_about(request, provider_name),
+                                    variables=_about(request, provider_name, skill_names),
                                     additions=request.additions, team=teammates)
         resume = (None if request.fresh else kept.get_session(
             agent, request.conversation, provider_name, provider_alias))
@@ -872,8 +1004,13 @@ def _admit(request: Request) -> _TurnAdmission:
             # canonicalize a path adapter.
             "provider_name": provider_name,
             "provider_alias": provider_alias,
-            "model_name": (effective_model if request.provider_name is not None
-                           else request.model_name),
+            # **What was actually selected, and it is the value the adapter is handed.** This wrote
+            # `request.model_name` instead, so a turn running on the agent's configured model
+            # recorded none at all and the ledger could not say which model an agent runs on.
+            # `model_name` is the best-known answer and settlement may replace it with the one the
+            # brain reports; `admitted_model_name` is this fact and nothing overwrites it.
+            "model_name": effective_model,
+            "admitted_model_name": effective_model,
             "access_mode": request.access_mode,
             "provider_capabilities": json.dumps(can, sort_keys=True),
             "session_resumed": 1 if resume else 0,
@@ -882,7 +1019,7 @@ def _admit(request: Request) -> _TurnAdmission:
         })
         return _TurnAdmission(
             settled, provider_name, provider_alias, account_home, settings, effective_model, can,
-            teammates, prompt, resume, began, turn)
+            teammates, skill_names, prompt, resume, began, turn)
 
 
 def admitted_message(agent: str, turn: int, message: int) -> bool:
@@ -923,6 +1060,10 @@ def _the_brain(request: Request, provider_name: str, told: Dict[str, str], turn:
             # input would wait for an end that is not coming.
             stream.say(protocol.build_say_line(request.prompt))
             speaking = _speaking(agent, turn, stream, saying, reachable=reachable)
+            if speaking is None:
+                # Nothing will speak into this turn — one answering with a message's own key takes
+                # no word from anybody else — and a steerable brain reads until its input closes.
+                stream.no_more()
         else:
             # Told there is no more coming, so a brain that reads its input to the end can answer.
             stream.say(request.prompt)
@@ -969,8 +1110,12 @@ def _speaking(agent: str, turn: int, stream, saying,
     first time somebody interrupted it.
 
     **Nothing that goes wrong in here is allowed to be silent.** A thread whose exception nobody
-    retrieves failed invisibly, so a word that could not be said is written into the account as a
-    loss rather than leaving the turn reporting that it was fine.
+    retrieves failed invisibly, so a word that could not be said is written into the account as
+    `UNSENT` rather than leaving the turn reporting that it was fine.
+
+    **`UNSENT` and never `LOST`.** A brain that finished while somebody was still typing is an
+    ordinary race with an ordinary answer — the word stays durable for the next turn — and counting
+    it as a record that never arrived sent people looking for a vendor that had not moved.
     """
     if saying is None:
         return None
@@ -991,8 +1136,9 @@ def _speaking(agent: str, turn: int, stream, saying,
                     elif guidance.messages:
                         arriving.released_by_turn(
                             agent, guidance.conversation, guidance.messages, turn)
-                    kept.add_turn_record(agent, turn, LOST, {"lost_count": 1,
-                                                             "reason": "it had already finished"})
+                    kept.add_turn_record(agent, turn, UNSENT,
+                                         {"unsent_count": 1,
+                                          "reason": "it had already finished"})
                     return
                 if reachable is not None:
                     reachable.accepted(guidance)
@@ -1005,8 +1151,8 @@ def _speaking(agent: str, turn: int, stream, saying,
                     arriving.released_by_turn(
                         agent, guidance.conversation, guidance.messages, turn)
             with contextlib.suppress(Exception):
-                kept.add_turn_record(agent, turn, LOST,
-                                     {"lost_count": 1, "reason": f"not said: {why}"})
+                kept.add_turn_record(agent, turn, UNSENT,
+                                     {"unsent_count": 1, "reason": f"not said: {why}"})
         finally:
             # **Whatever happened, the brain is told there is no more coming.** A steerable brain
             # reads until its input closes; leaving it open because *we* went wrong is a turn that
@@ -1079,6 +1225,7 @@ def _became(request: Request, turn: int, said: List[Dict[str, Any]], stream,
     unattended = request.situation in (instructions.SCHEDULE_TO_AGENT,
                                        instructions.AGENT_TO_AGENT)
     closing = protocol.last_thought(said)
+    closing_response = protocol.closing_response(said)
     reply = closing if unattended else protocol.reply(said)
     answered = bool(reply.strip()) if unattended else protocol.has_answer(said)
     brain_said = protocol.brain_said_ok(said)
@@ -1151,7 +1298,8 @@ def _became(request: Request, turn: int, said: List[Dict[str, Any]], stream,
 
     return {
         "outcome": Outcome(turn=turn, turn_status=status, reply=reply,
-                           last_thought=closing, failure_code=code,
+                           last_thought=closing, closing_response=closing_response,
+                           failure_code=code,
                            failure_message=message, usage=used,
                            files=tuple(protocol.file_records(said)),
                            provider_name=provider_name, provider_alias=provider_alias,
@@ -1160,17 +1308,20 @@ def _became(request: Request, turn: int, said: List[Dict[str, Any]], stream,
             "exit_code": gone.code,
             "failure_code": code,
             "failure_message": (message or "")[:AN_EVENT_AT_MOST] or None,
-            # **The model that answered, not the one asked for.** Written at settlement rather
-            # than at admission because only the brain knows which one really ran, and left alone
-            # when it named none so a requested model is not erased by a brain that stayed quiet.
-            **({"model_name": used.model_name} if used.model_name else {}),
+            # **The model that answered, and it is a different fact from the one asked for.**
+            # Written at settlement because only the brain knows which one really ran, and left
+            # alone when it named none — so `model_name` stays the best-known answer rather than
+            # being emptied by a brain that stayed quiet, and `reported_model_name` says whether a
+            # brain named one at all. A row with neither is a row an older release wrote.
+            **({"model_name": used.model_name,
+                "reported_model_name": used.model_name} if used.model_name else {}),
             "usage_reported": 1 if used.usage_reported else 0,
             "input_tokens": used.input_tokens, "output_tokens": used.output_tokens,
             "cache_read_tokens": used.cache_read_tokens,
             "cache_write_tokens": used.cache_write_tokens,
             "context_tokens": used.context_tokens,
-            "unknown_records": _counted(agent, turn, UNKNOWN),
-            "lost_records": _counted(agent, turn, LOST),
+            # The three drift counters are deliberately absent: each is kept by the insert that
+            # causes it, so a record written after this runs is still counted. See `kept.SETTLED`.
             "raw_offset_start": began_at, "raw_offset_end": ended_at,
         },
     }
@@ -1223,11 +1374,13 @@ def _settled_whatever_happens(agent: str, turn: int) -> Iterator[_Settling]:
                  logs.WARNING)
 
 
-def _about(request: Request, provider_name: str) -> Dict[str, object]:
+def _about(request: Request, provider_name: str,
+           skill_names: Optional[str] = None) -> Dict[str, object]:
     """The variables a layer may read, for this turn."""
     return {
         "agent_name": request.agent,
         "agent_home": str(directory.home(request.agent)),
+        "install_root": str(paths.home()),
         "provider_name": provider_name,
         "access_mode": request.access_mode,
         "schedule_name": _schedule_name(request),
@@ -1235,7 +1388,16 @@ def _about(request: Request, provider_name: str) -> Dict[str, object]:
         "source_kind": request.source,
         "audience_id": request.place or request.agent,
         "caller_agent": request.caller_agent,
+        "skill_names": _skill_names(request.agent) if skill_names is None else skill_names,
     }
+
+
+def _skill_names(agent: str) -> str:
+    """The active granted skill names, in the same order the runtime exposes them."""
+    try:
+        return ", ".join(one.name for one in grants.held(agent)) or "none"
+    except OSError:
+        return "unavailable"
 
 
 def _schedule_name(request: Request) -> str:
@@ -1283,20 +1445,6 @@ def _bounded(record: Dict[str, Any]) -> Dict[str, Any]:
             kept_of_it[name] = kept_of_it[name][:200]
     kept_of_it["truncated"] = True
     return kept_of_it
-
-
-def _counted(agent: str, turn: int, of_a_kind: str) -> int:
-    """How many records of one kind this turn left, asked of the records rather than remembered.
-
-    Counting what was written beats counting as it goes: a record the account did not accept is not
-    one this number may claim, and the two would drift the first time a write was refused.
-    """
-    try:
-        return sum(1 for one in kept.list_turn_records(agent, turn)
-                   if one["record_type"] == of_a_kind)
-    except Exception:                                  # noqa: BLE001 — a count that cannot be taken
-        # must not be the reason a turn fails to settle; nothing downstream branches on it.
-        return 0
 
 
 def _trouble(stream) -> str:

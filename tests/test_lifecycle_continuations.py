@@ -57,7 +57,7 @@ class LifecycleContinuations(support.Isolated):
             ).fetchone()
         return dict(found)
 
-    def test_only_an_active_channel_turn_with_one_exact_owner_origin_is_accepted(self):
+    def test_only_an_active_channel_turn_with_an_exact_owner_origin_is_accepted(self):
         with turns.claiming(self.agent, self.conversation), \
                 mock.patch.dict(os.environ, self.origin):
             got = continuations.origin()
@@ -67,6 +67,19 @@ class LifecycleContinuations(support.Isolated):
         with mock.patch.dict(os.environ, self.origin):
             with self.assertRaisesRegex(continuations.NoOrigin, "active channel"):
                 continuations.origin()
+
+    def test_mid_turn_owner_guidance_becomes_the_exact_continuation_origin(self):
+        guidance = arriving.recorded(
+            self.agent, "discord", "1180", "2207", "finish the update and continue")
+        arriving.handled_by_turn(
+            self.agent, self.conversation, (guidance.message,), self.turn)
+
+        with turns.claiming(self.agent, self.conversation), \
+                mock.patch.dict(os.environ, self.origin):
+            got = continuations.origin()
+
+        self.assertEqual(
+            (self.agent, self.turn, self.conversation, guidance.message), got)
 
     def test_terminal_and_ambiguous_callers_write_nothing(self):
         kept.finish_turn(self.agent, self.turn, kept.DONE, {})
@@ -227,11 +240,13 @@ class LifecycleContinuations(support.Isolated):
                 mock.patch.object(hosting, "marked", return_value=True) as marked:
             answerer._resumed(self.agent, handoff.id)
 
+        work = marked.call_args_list[0].kwargs["work"]
+        self.assertTrue(work)
         self.assertEqual(
             [mock.call(self.agent, directory.logs(self.agent), mock.ANY,
-                       "discord", "1180", answering.WORKING),
+                       "discord", "1180", answering.WORKING, None, work=work, work_for=None),
              mock.call(self.agent, directory.logs(self.agent), mock.ANY,
-                       "discord", "1180", answering.DONE)],
+                       "discord", "1180", answering.DONE, None, work=work, work_for=None)],
             marked.call_args_list)
 
     def test_an_admitted_continuation_failure_stops_the_channel_state(self):
@@ -251,9 +266,14 @@ class LifecycleContinuations(support.Isolated):
                 mock.patch.object(hosting, "marked", return_value=True) as marked:
             answerer._resumed(self.agent, handoff.id)
 
+        work = marked.call_args_list[0].kwargs["work"]
+        self.assertTrue(work)
         self.assertEqual(
-            [answering.WORKING, answering.FAILED],
-            [one.args[-1] for one in marked.call_args_list])
+            [mock.call(self.agent, directory.logs(self.agent), mock.ANY,
+                       "discord", "1180", answering.WORKING, None, work=work, work_for=None),
+             mock.call(self.agent, directory.logs(self.agent), mock.ANY,
+                       "discord", "1180", answering.FAILED, None, work=work, work_for=None)],
+            marked.call_args_list)
 
     def test_a_suppressed_continuation_never_starts_channel_state(self):
         kept.finish_turn(self.agent, self.turn, kept.DONE, {})

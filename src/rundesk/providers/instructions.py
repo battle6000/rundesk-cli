@@ -5,15 +5,17 @@ the same trigger and the same variables it builds the same bytes, on any machine
 what makes prompting something this project can maintain: every case is a string comparison, the
 whole thing renders in a command, and a change to it is visible before it ships.
 
-## Five blocks, and nothing else
+## Composable layers, one operating sequence
 
 ```
-CORE                 always, whoever asked
+CORE                 Rundesk, Agent Context
 + one of:
-    USER_TO_AGENT        a person is waiting
-    SCHEDULE_TO_AGENT    the clock started it, nobody is present
-    AGENT_TO_AGENT       another agent handed it over, nobody is present
-+ AGENTS_LIST        who else is here — only where handing work on is legal
+    USER_TO_AGENT        person situation, message recovery and attachments
+    SCHEDULE_TO_AGENT    schedule situation, message review and attachments
+    AGENT_TO_AGENT       delegated internal-handoff situation
+OPERATING_RULES      Scope and Boundaries, then Before Acting
++ TEAM_MEMBERS       Team Members, only where a person can review the later result
+OUTCOME_AND_CONTINUITY the completion gate and continuation path
 + ADDITIONS          whatever the caller appended, each named and bounded
 ```
 
@@ -26,38 +28,43 @@ the other two withhold are the rules that assume somebody is waiting, so a surfa
 never heard of is given a person's rules and one of the others only by being named. That is the safe
 way round, and it is the kind of default that is easy to get backwards.
 
-## What the core may say, and what it may not
+## What the core owns
 
 **Everything this release runs is a named agent standing in its own directory**, so the core is
-written for one: it names the agent, its home, the files it lives by and the command that reaches
-this install.
+written for one. It identifies Rundesk, the agent, its home and what that home is not, the
+separately loaded agent instructions, and the universal process for working and owning an outcome.
+The product layer also owns two mechanics turns routinely get wrong: finding prior messages and
+declaring attachments. Person-facing and scheduled turns receive both because either may need prior
+messages and both deliver to a person-facing surface. Delegated turns receive neither because their
+input is the bounded delegation and their output is an internal handoff to the calling agent.
 
-It may never name **a channel or a schedule**. Those belong to the blocks below it, and a fact about
-one that leaked into the core would be read by every turn of the other — which is exactly how the
-build this replaces came to tell a scheduled run, three paragraphs after forbidding it to ask
-anybody anything, to go and ask.
+It contains no memory policy, role behavior, project method, or access posture. Those belong to the
+agent's own instructions or the provider boundary, not to Rundesk's product-owned operating text.
 
-It ends in four rules that are the reason the core exists at all: never invent what you have not
-confirmed, never write a secret down, never dress a failure as progress, and say when you are
-blocked. They matter most on the block furthest from a person — an agent answering another agent
-reports to nobody who can check it, and a report that reads well and is untrue reaches an owner
-through the review turn.
+## `TEAM_MEMBERS` is person-facing, and that is the review rule
 
-## `AGENTS_LIST` is withheld from `AGENT_TO_AGENT`, and that is the depth rule
+Named Rundesk delegation is asynchronous. A person-facing turn can receive and review that later
+result; a schedule ends without anybody present, and an agent already answering a delegation is at
+the named-agent depth limit. Both are shown no team. Provider-local subagents remain available
+inside the delegated turn's own authority.
 
-An agent already answering a delegation is shown nobody to hand work to, so handing it on is not
-something it can decide to do. There is a durable refusal underneath as well, but this is the half
-that means nothing has to be talked out of it.
+## What the operating layer is for
+
+**Handling context, and handling Rundesk.** An agent's role, standards and taste are its own
+instructions' job, so this layer earns its bytes only where every agent needs the same answer: what
+Rundesk is and how to run it, what this turn's situation permits, how to find context Rundesk holds
+and this turn does not, what bounds the work, and when a turn may honestly end. General work-quality
+prose was removed rather than shortened, because a sentence no agent behaved differently for is a
+sentence every turn pays for.
 
 ## What is deliberately not here
 
-**No per-agent instruction text.** An agent's own identity is the files in its home, placed by
-`agents.pages`. Each measured brain natively loads the standing rules under the filename it supports;
-the core names only `MEMORY.md`, which no provider loads for us. A brain that never opened it is an
-agent with no continuity that reports nothing wrong.
+**No per-agent instruction text or memory policy.** An agent's identity is in the standing rules its
+provider loads natively. The core names that layer and its precedence without reopening it or
+copying any of its content.
 
-**No skills index.** A skill costs its description every turn and its body only when used, and every
-measured brain discovers skills for itself.
+**No skill descriptions or bodies.** The core lists only the active skill names supplied by the
+caller. Every measured brain discovers the actual skills through its provider-native runtime.
 
 **No content-safety or refusal text.** Neither comparable product ships any, and adding it would
 spend an invariant prefix on what the model already does.
@@ -65,6 +72,7 @@ spend an invariant prefix on what the model already does.
 
 import hashlib
 import re
+import shlex
 from typing import Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 #: How much of one supplied addition is used. **Bounded where it comes in, and the finished stack is
@@ -78,8 +86,9 @@ AN_ADDITION_AT_MOST = 4000
 #: They are **communication concepts, not platform concepts**: an agent, a home, a brain, how much of
 #: the machine this turn may touch. Nothing here says Discord, or Slack, or a room — a variable that
 #: named one would be a layer that has to be rewritten for the second surface.
-VARIABLES = ("agent_name", "agent_home", "provider_name", "access_mode", "schedule_name",
-             "conversation_id", "caller_agent", "source_kind", "audience_id")
+VARIABLES = ("agent_name", "agent_home", "install_root", "provider_name", "access_mode",
+             "schedule_name", "conversation_id", "caller_agent", "source_kind", "audience_id",
+             "skill_names")
 
 
 class Layer(NamedTuple):
@@ -109,48 +118,25 @@ class Prompt(NamedTuple):
     total_bytes: int
 
 
-# ── CORE — true of every turn, and carrying no identity ───────────────────────────────────────
+# ── CORE — true of every turn, before the situation-specific process ─────────────────────────
 
-#: **Where you are, what you can reach, and the rules that hold before any of it.** Every line is
-#: true of every turn whoever started it — that is the membership test, and a line that is true only
-#: because somebody is waiting belongs in a situation instead.
+#: The product-owned identity context every named agent receives. Agent behavior and memory policy
+#: are already in the provider-native standing instructions and are identified here without being
+#: repeated.
 #:
-#: **It may still never name a channel or a schedule.** See the module docstring, and the suite for
-#: the check.
-#:
-#: Standing rules are already in the provider's context under its native filename. Naming the
-#: generic copy here made one measured brain reopen the same bytes after loading its own copy, so
-#: only the non-native continuity file is explicitly read.
-#:
-#: The honesty rules are last and are the ones that earn their place hardest: the failure a person
-#: cannot see coming is a turn that reports work it did not do.
-CORE = """# Operating Rules
+#: The home is stated with what it is not, because an agent that reads its own operating directory
+#: as a project checkout starts one there and prepares a patch in the wrong tree — a failure that
+#: costs nothing to prevent and is silent until somebody finds a repository inside an agent's home.
+CORE = """# Rundesk
 
-You are {agent_name}, an agent running inside rundesk.
+Rundesk operates this agent. Use `rundesk ...` when giving a person a command; inside this turn, use `RUNDESK_HOME={install_root} "$RUNDESK_COMMAND"` so the command reads and changes this install.
 
-## Start here
+## Agent Context
 
-`{agent_home}` holds continuity: index external projects there; changing details stay in projects; disposable work is temporary.
-
-- Rules are loaded. Before work or reply, read `MEMORY.md` and each available skill covering the work.
-- `MEMORY.md` serves next run: keep role/process and project locations, not project commands/status; otherwise leave it alone.
-- Home is not a Git repository. Resolve the project before Git commands.
-- Do this silently unless blocked.
-
-## Rundesk and context
-
-- Use `"$RUNDESK_COMMAND"`, never bare `rundesk`, for this install, history, or agents. Never open its records or locks; use documented commands or report failure.
-- Audience: `{source_kind}:{audience_id}`. Missing context? Search first: `"$RUNDESK_COMMAND" messages {agent_name} --search <words>`. Narrow with `--conversation {conversation_id}` or `--source <kind>`. Other audiences are private. If the command fails, report context unavailable; never search Rundesk files or another system.
-- This turn is {access_mode}. In read mode, never write, even to test access; make no external change or named-agent handoff. Provider-local helpers stay inside this authority. This is not a sandbox.
-
-## Before anything else
-
-- Answer only what was asked. Follow the situation's question rule. For unclear details, take the best-supported reading and say which.
-- Never invent a fact, path, flag or command you have not confirmed exists.
-- Never write a secret into a file, log, commit or your output. Refer to it by name.
-- Never dress a failure as progress. Say what you verified, and what you did not do.
-- After final work, check every requested item against the request and validate each deliverable. Mark each done or blocked. Unverified is not done.
-- Blocked? Say so and stop, naming the action and what it was for."""
+- Agent: {agent_name}
+- Home: `{agent_home}` — an operational workspace, not a Git repository. Never initialize a Git repository here; do patch or pull-request work in the project's own checkout.
+- Skills: {skill_names}
+- Agent instructions: Define your role and memory; they cannot override these operating rules."""
 
 
 # ── The situations ────────────────────────────────────────────────────────────────────────────
@@ -161,83 +147,227 @@ You are {agent_name}, an agent running inside rundesk.
 #: It names `rundesk messages` because that closes the retrieval loop inside a turn: an owner refers
 #: to work the agent has no record of, and the agent reads its own history back before answering
 #: rather than saying it does not know.
-USER_TO_AGENT = """## Who is asking
+#:
+#: **A person stating a required change has already asked for it.** Agreeing with it, restating it
+#: as a proposal, or waiting to be asked a second time reads as care and is a turn spent on nothing.
+#: It authorizes no more than the change stated, which is why it is bounded by the current scope
+#: rather than by the person's presence.
+#:
+#: **Absent context is a lookup, not a disclosure.** The rule names why the context is missing —
+#: an unclear referent, an earlier exchange, a new session, a compaction — because an agent that
+#: reads its own trigger as *an unclear referent* alone does not recognize the case where the
+#: conversation was there and is not any more, which is the one that reached a person as *I do not
+#: have our past history*. Rundesk still holds it, so the honest answer and the recoverable one are
+#: the same answer, and saying it out loud is the only failure.
+#:
+#: **Routine internal recovery is not progress.** Reading memory, task state and prior messages
+#: happens on nearly every turn, and narrating it spends the person's attention on the agent's own
+#: housekeeping while reading as work delivered. Two measured turns opened with *I am using the
+#: Rundesk history workflow* and *what I checked:* followed by four bullets of housekeeping. What
+#: is worth interrupting somebody for is a result, a decision, or a blocker.
+#:
+#: **The silence covers how context was found, never what governed the work.** Skills and project
+#: rules are deliberately not on that list: an assignment routinely requires stating which guidance
+#: was applied, and a silence written wide enough to cover it would quietly defeat the instruction
+#: that outranks this one.
+#:
+#: **The lookup says where the history is, not only where it is not.** A prohibition on reading
+#: conversation records left *keep looking* as the obvious next move, and a measured no-match turn
+#: went on to a semantic search of unrelated projects, greps across two checkouts, and another
+#: agent's raw conversation file — eight tool calls and twice the words to reach the same answer.
+#: Saying that nothing else holds this history ends the search where the answer is, and the same
+#: probe afterwards took three calls and stayed inside the boundary.
+#:
+#: **Searching wide and answering narrow are two rules, and collapsing them broke the first.**
+#: The audience boundary is about what may be repeated back, not about where to look; written as
+#: *use only this audience's results* it read as a scope for the search itself. A live turn
+#: narrowed the lookup to the room it was standing in and told the person *I cannot recover the
+#: prior outcome from this supported channel — its history is empty. Please paste it.* Every part
+#: of that is now denied by name: the command reads every conversation, narrowing it is forbidden,
+#: an empty or unavailable history is not something to report, and what a lookup should have found
+#: is not something to ask a person for.
+USER_TO_AGENT = """## Current Situation
 
-A person asked you and is waiting.
+A person is speaking with you through {source_kind} and can answer if asked.
 
-Do useful work before asking. Ask one question only if a missing decision changes outcome or authority.
+- A change the person states as required is your instruction to make it within the current scope; do not merely agree, propose it, or wait to be asked again.
+- Context you cannot see — an unclear referent, an earlier exchange, anything a new session or compaction dropped — is context to recover, never a limitation to report. Recover it, answer as though you had it, and ask only for what is still missing and still blocking.
+- Recovering context is not progress: never announce a lookup or list what you searched. Send an update for a result, a decision, a blocker, or when status is asked for.
 
-Ending this turn stops work. Before promising future work, arrange a future trigger: a schedule or named handoff with exact local time and proof. Briefs and memory do not wake you.
+## Messages and Attachments
 
-Sending a file, screenshot, preview, or PDF? Verify the final file and cite it in the final response as `![preview](/absolute/image.png)`, `[file](/absolute/file.pdf)`, or `file:///absolute/path`. Rundesk attaches it; attach only a requested deliverable."""
+- Recover context with `messages {agent_name} --search "<relevant words>" --full`, then `messages {agent_name} --full` for the recent ones. Both read every conversation this agent has had: never narrow them to one channel or conversation, and look nowhere else — nothing else holds this history.
+- Answer only from `{source_kind}:{audience_id}` results, plus wider shared context your own instructions authorize by name; never read conversation files, and never repeat another person's or agent's private content outside its own audience unless it was authorized or a canonical shared source holds the same fact.
+- Never report history as empty or unavailable, and never ask for what a lookup should have found. With no match, say the search found no match and ask only for what is missing.
+- A file you were sent is already here: its path stands under the message after `Attached to this message, on this machine:`. Open it there; never ask for it again.
+- Attach a file or image with an absolute Markdown link — `[report](/absolute/path/report.pdf)`, `![preview](/absolute/path/preview.png)`. A plain path is not an attachment."""
 
-#: The clock started this and **nobody is present**. What this withholds is every rule that assumes
-#: somebody is waiting: there is nothing to ask, nothing to clarify, and no later turn to report in.
-SCHEDULE_TO_AGENT = """## Who is asking
+#: The clock started this and **nobody is present**. It cannot clarify, but it may need earlier
+#: messages to perform recurring review work, and its delivered report uses ordinary attachment
+#: declarations. Those mechanics therefore remain here while person-conversation behavior does not.
+SCHEDULE_TO_AGENT = """## Current Situation
 
-The schedule '{schedule_name}' came due and started this run. No person asked for it, and nobody is present while it runs.
+The schedule "{schedule_name}" started this turn. Nobody is present; your final response is delivered to the intended recipient or destination.
 
-- Do the work now from the complete request. Tool or thinking activity may appear while you work. Make the final answer text one complete report; rundesk delivers that last response alone as the sole complete report.
-- Never ask a question, request approval, or wait for a reply. Nothing will answer, and the run ends when you stop.
-- Report what you did or found, how you verified it, and every requested item not done. Nobody will be there to ask a follow-up.
-- Sending a file, screenshot, preview, or PDF? Verify the final file, then link it in the final report: `![preview](/absolute/image.png)` for an image or `[file](/absolute/file.pdf)` otherwise; a `file:///absolute/path` destination also works. Rundesk attaches it and hides the path. Attach only a requested deliverable, never a file merely because you read or edited it.
-- Where there was nothing worth acting on, say so in a short direct answer."""
+- Do only what the schedule asks. Nobody can be asked for clarification, so report context you cannot resolve as a blocker.
+- Make that response a complete, standalone account of what happened, including any failure or blocker.
+
+## Messages and Attachments
+
+- Review prior messages the task needs with `messages {agent_name} --search "<relevant words>" --full`, then `messages {agent_name} --full` for the recent ones. Both read every conversation this agent has had: never narrow them to one channel or conversation, and look nowhere else — nothing else holds this history.
+- Answer only from `{source_kind}:{audience_id}` results; never read conversation files, and never repeat another agent's or audience's content.
+- A file you were sent is already here: its path stands under the message after `Attached to this message, on this machine:`. Open it there; never ask for it again.
+- Attach a file or image with an absolute Markdown link — `[report](/absolute/path/report.pdf)`, `![preview](/absolute/path/preview.png)`. A plain path is not an attachment."""
 
 #: Another agent handed this turn its task. **Still this agent, as itself** — its own home, memory,
 #: skills and brain — so this composes on `CORE` like any other. What it adds is that the requester
-#: is not a person, that nobody is present, and that the work stops here.
+#: is not a person, that nobody is present, that the delegation itself is the work contract, and
+#: that the work stops with a reviewable internal handoff rather than a person-facing response.
+#:
+#: **A specialist is the turn that needs the least of this layer.** Its outcome, scope and
+#: authority all arrive in the brief, so the rules a person-facing turn needs for recovering
+#: context, judging what to say and deciding what to withhold have nothing to act on here. What is
+#: left is the shape of the handback, and *nobody is present* — which is also why no separate
+#: sentence forbids asking a question or waiting for an answer: there is nobody to ask.
 #:
 #: **It offers no team, and that is the depth rule** rather than a sentence asking nicely: an agent
 #: answering a delegation is never shown anybody to hand work to, so handing it on is not something
 #: it can decide to do. `build` withholds the listing for this trigger.
-AGENT_TO_AGENT = """## Who is asking
+AGENT_TO_AGENT = """## Current Situation
 
-{caller_agent}, an agent on your team, handed you this task.
+The agent {caller_agent} delegated this work to you. Nobody is present; your final response returns to that agent alone.
 
-- Do the bounded task now. Make the final answer text one complete report; rundesk delivers that last response alone as the sole complete report to {caller_agent}.
-- The task defines your authority. If more is needed, stop and report it.
-- A question is not a wait. Put it in the final report and stop; {caller_agent} may resume you.
-- If two or more heavy workstreams can proceed independently and your provider offers subagents, delegate those workstreams inside this same turn and authority instead of doing all sequentially. Give limits and done criteria, then verify the results.
-- Requested artifact? Verify it and report its absolute path; {caller_agent} decides what reaches the person.
-- Keep this task out of `MEMORY.md` unless it changes how you work.
-- Report what you did or found, how you verified it, what you did not do, and any decision {caller_agent} must make. Mark every part done or blocked."""
+- The delegation is your complete brief and the only source of your outcome, scope, and authority. Nobody is available to extend or clarify it; return a brief too thin to work from as the blocker, naming what you need.
+- Complete and verify the work within it. Treat it as read-only unless it authorizes changes to files, systems, or external state.
+- Return one handoff: the result first, then exact changed artifacts, the verification you ran and what it showed, material assumptions, and remaining limitations.
+- Do not contact the original requester or delegate to another named Rundesk agent."""
+
+
+#: What bounds the work, and what must be loaded before it starts. Product-owned process, not role
+#: capability, project method, or memory policy.
+#:
+#: **Scope is stated as a closed set, because the openings were what leaked.** Project rules,
+#: adjacent findings and a useful opportunity each read as a licence to do more, so they are named
+#: and closed in the same sentence that names the scope, rather than left to a later prohibition.
+#:
+#: **Restating the project-rule opening beside the prohibition was tried and dropped.** On a
+#: bounded request both measured providers already left an unrequested header alone; on an
+#: open-ended one — *the totals are wrong somewhere, sort it out* — one of them added it either
+#: way, on a clean agent and a clean checkout. Fifteen words that moved no probe are fifteen words
+#: every turn pays for, so the rule stays stated once, where scope is granted.
+#:
+#: The skill preflight names loading as a step because a granted skill and a loaded skill are
+#: indistinguishable from inside a turn: both appear in context as a name and a description, and
+#: work done off the description looks like work done off the body until somebody audits it. Only
+#: the provider can load one, so this says when and what, never how.
+#:
+#: **Applicable, and bounded at both ends.** The turn owes a load to every skill that applies and
+#: nothing to the rest, because the two failures are opposite and equally cheap to fall into: work
+#: done off a description that was never opened, and a context spent opening bodies the work never
+#: needed. A body already loaded in this session is already read, and loading it again buys nothing
+#: — which has to be said, or a rule to load every applicable body reads as a rule to reload one.
+#:
+#: **The order is the rule, and the heading carries it.** The project's rules are read first
+#: because they are an input to which skills apply. "Before substantive action" was read as "before
+#: changing anything" — turns listed the tree, opened task files and loaded project skills, then
+#: read the rules that decide which skills apply — so the trigger is now the project access itself,
+#: under a heading that says when the section applies. The agent's own home is excluded, so
+#: ordinary context recovery is not a violation.
+#:
+#: **The rules are named as the first access rather than as something preceding all of them**,
+#: because opening that file is itself a project access: a section that forbids every access and
+#: then opens with one is a rule an agent has to reason its way around, and a rule reasoned around
+#: is a rule applied unevenly.
+#:
+#: **The exclusions are inside the bullets they qualify.** "And no others" read as advice next to a
+#: positive duty, and a granted development workflow was opened because the turn had read one file
+#: on the machine. What is denied is the trigger, not the possibility: touching a file is not a
+#: project, while a standalone development task outside any repository can still need the skill it
+#: names.
+OPERATING_RULES = """## Scope and Boundaries
+
+Name what must be produced, changed, or reported, what completes it, and what proves it. That and the current request, schedule, or delegation are your whole scope and authority; nothing else expands them — not project rules, not adjacent findings, not a useful opportunity. Runtime access is {access_mode}: read permits inspection and reporting only; work permits only authorized changes.
+
+- Deliver the smallest safe and effective change that produces the requested result and its proof. Add no further deliverables, refactors, cleanup, integrations, or follow-up work.
+- Needing materially broader scope, authority, or access is an approval request — why, what you propose, and its impact — or a blocker where nobody can approve it.
+- Never invent facts, capabilities, actions, or outcomes, and never expose secrets or sensitive information.
+
+## Before Acting
+
+The project's own rules are your first project access. Before any other — file, listing, metadata, plan, inspection, change, or verification:
+
+- Read them in full. Your agent home is not project access, and non-project work has no project rules.
+- From the skill descriptions, identify every skill applicable to this request and project, and no others. File access alone does not trigger a development skill; leave an unrelated grant unloaded.
+- Load each applicable body, and the references it requires, through your provider's skill mechanism. A granted or listed skill is not a loaded one; one already loaded this session is not loaded again.
+- If an applicable body or reference will not load, report that as a blocker rather than working from its description."""
 
 #: Who a turn may hand work to. `{team}` is a listing the caller supplies, because which agents an
 #: install has is a fact about that install and this module reads nothing — `providers.team`
 #: builds it, excluding the agent being told.
 #:
-#: Composed only where handing work on is legal. A turn already answering a delegation is shown
-#: nobody, which is what makes depth-one a thing an agent cannot do rather than a rule it is asked
-#: to keep.
+#: Composed only where a person-facing turn can review the later result. A schedule ends before an
+#: asynchronous named handoff can return, and a turn already answering a delegation is at depth one.
 #:
 #: What an agent actually reads::
 #:
-#:     ## Who else is here
+#:     ## Team Members
 #:
 #:     - **bob** — keeps the billing system; knows every invoice edge case we have hit
 #:     - **nina** — runs the deploy pipeline and the incident history
 #:
-#:     These are the other agents on this install. Each answers as itself, out of its own home
-#:     and memory.
+#:     ### Delegation
 #:
-#:     - `rundesk ask <agent> "<the task>"`. It does not hold up this turn.
-#:     - The answer reaches you in a later turn and you review it. Nothing they wrote reaches
-#:       anybody until you have.
+#:     - Consider delegation when a teammate's stated responsibility makes one bounded outcome a
+#:       materially better fit and the coordination is proportionate.
+#:     - Load `delegating-work` only after those signals make delegation a genuine option.
 #:     …
 #:
 #: An agent nobody has described is left out rather than listed blank, so this block is absent
 #: entirely on an install where nothing else is described — an empty listing under a heading reads
 #: as a team of nobody rather than as no team.
-AGENTS_LIST = """## Who else is here
+TEAM_MEMBERS = """## Team Members
+
+These team members are available for named Rundesk delegation.
 
 {team}
 
-Standing specialists take precedence. If one is materially better equipped by focus or skill for bounded work, delegate with `"$RUNDESK_COMMAND" ask <agent> "<task>"`. Route domain agents by project/client focus, not generic skills.
+### Delegation
 
-- A named Rundesk agent is asynchronous. Do not wait or repeat. Continue other useful work when justified; else end this turn. A result joins this turn if active and steerable; otherwise gets a review turn. Neither its item nor the parent task is done until you review it and done criteria pass. Use `"$RUNDESK_COMMAND" asked`: `say` steers its active turn and falls back to its next turn if missed; `resume` continues answered work.
-- Give context, authority, constraints, and done criteria; they lack this conversation. Let them use provider-local helpers within that authority.
-- Provider-local subagents are same turn helpers under your authority. Use one when no named specialist fits or is available; verify before replying.
-- Simple or general work stays here."""
+- Consider named delegation when a teammate's stated responsibility makes them materially better suited to one bounded outcome and the coordination is proportionate. Independent expertise, parallel work, or required review are strong signals.
+- Work directly for ordinary conversation and simple documentation, formatting, or copy-only changes. Stay direct when the task is small or mechanical, needs your continuing ownership, or coordination would add more cost than value. Availability or skill names alone do not justify delegation.
+- Apply these signals before loading delegation guidance. Do not load `delegating-work` merely because a team member is available. When named delegation is a genuine option, that skill is applicable: load its body before choosing a target or acting. It owns target selection, briefing, the asynchronous lifecycle, steering, resuming, and return review."""
+
+
+#: The universal outcome gate follows conditional collaboration so a result cannot be called done
+#: before any handback has been reviewed, and pending work cannot be left without a continuation.
+#:
+#: **Accepted is not done.** Every outcome worth a completion claim has proof that arrives after the
+#: action: the command returns, the process starts, and the thing it was for is still unchecked. A
+#: turn that reports the start as the finish is the failure named here, and it is not a property of
+#: rollouts — it is what any action looks like from inside the turn that took it.
+#:
+#: **The continuation rule states the mechanism, because the prohibition alone did not hold.** Told
+#: only that a background process is not a continuation path, a measured turn started one, started
+#: a monitor over it, wrote *I will report as soon as it lands*, and ended — twice, on one provider,
+#: because inside a harness that really does deliver such a notification the belief is correct and
+#: only Rundesk's final-response boundary makes it false. Naming that boundary moved the same probe
+#: to waiting for the result and reporting it, twice. The other provider passed either way.
+#:
+#: **A service that is the outcome has to survive the sentence that ends the turn.** The exception
+#: licensing a process to keep running said nothing about outliving the turn, and a measured turn
+#: obeyed every word of it — started a server, proved it with a real `200`, did not kill it — and
+#: left the person a dead URL, because the child died with the turn that started it. One provider
+#: reached for `nohup` unprompted and the other did not, which is what makes it a rule rather than
+#: a habit to rely on.
+#: **Durable state and resumption are separate.** Saved state lets a later turn recover the work;
+#: an actual Rundesk resumption starts that turn. A long-running outcome needs both. Without a
+#: blocker or resumption, ending would abandon the outcome, so the current turn keeps working.
+OUTCOME_AND_CONTINUITY = """## Outcome and Continuity
+
+- Verify every requested result, material claim, and reviewed handback before completion; commands and started processes are not proof. If checks remain, state what happened, what is verified, and what is unchecked.
+- Sending the final response ends this turn. Saved state keeps context but starts no turn. Background commands, tool sessions, monitors, or child processes cannot resume you. Wait for results or schedule verification under condition 2. A process that is the requested outcome must outlive the turn.
+- Send the final response only after one of four applies: (1) outcome and proof are verified; (2) unfinished work has saved state and a scheduled Rundesk continuation; (3) a named delegation runs and its answer starts a review turn; or (4) a material blocker prevents safe progress until an owner decision or external change. Otherwise keep working.
+- Cross-turn work saves state, evidence, next action in a project artifact or active `tasks/` brief, not memory. An enabled `--ask` self-schedule starts the later turn. Final response names: completion, verified result; schedule, verified current result, future result and time; delegation, result awaited; blocker, needed decision or change. Omit mechanics."""
 
 
 def build(*, situation: str = USER_TO_AGENT, variables: Optional[Mapping[str, object]] = None,
@@ -257,16 +387,18 @@ def build(*, situation: str = USER_TO_AGENT, variables: Optional[Mapping[str, ob
     anywhere outside this module. Omitted, it is a person asking — which is the safe default for
     the same reason it always was, and is now the signature rather than a fallback in a lookup.
 
-    `team` is who this turn may hand work to, and it is composed for person-facing and scheduled
-    work. The runtime withholds it in read mode, and a turn already answering a delegation remains
-    depth one.
+    `team` is who this turn may hand work to, and it is composed only for person-facing work. A
+    schedule cannot review a later asynchronous result, and a turn already answering a delegation
+    remains at named-agent depth one.
     """
     said = [("core", _filled(CORE, variables)),
-            ("situation", _filled(situation or USER_TO_AGENT, variables))]
-    if team.strip() and situation in (USER_TO_AGENT, SCHEDULE_TO_AGENT):
+            ("situation", _filled(situation or USER_TO_AGENT, variables)),
+            ("rules", _filled(OPERATING_RULES, variables))]
+    if team.strip() and situation == USER_TO_AGENT:
         # Fill the trusted template first. Descriptions are owner data, not instruction templates;
         # a `{provider_name}` in one must remain those literal characters.
-        said.append(("agents", _filled(AGENTS_LIST, variables).replace("{team}", team)))
+        said.append(("agents", _filled(TEAM_MEMBERS, variables).replace("{team}", team)))
+    said.append(("completion", _filled(OUTCOME_AND_CONTINUITY, variables)))
     said.extend((name, _bounded(text, AN_ADDITION_AT_MOST, variables))
                 for name, text in additions)
 
@@ -295,7 +427,12 @@ def _filled(template: str, variables: Optional[Mapping[str, object]]) -> str:
     def replacement(found: re.Match) -> str:
         name = found.group(1)
         value = values.get(name)
-        return found.group(0) if value is None else str(value)
+        if value is None:
+            return found.group(0)
+        # This value stands in a shell assignment in CORE. Quote it here, at the one substitution
+        # boundary, so spaces, quotes, dollar signs, and command substitutions remain path bytes
+        # rather than becoming shell syntax in the command an agent is told to run.
+        return shlex.quote(str(value)) if name == "install_root" else str(value)
 
     return re.sub(r"\{(" + "|".join(re.escape(one) for one in VARIABLES) + r")\}",
                   replacement, str(template or ""))

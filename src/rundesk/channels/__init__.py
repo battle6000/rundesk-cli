@@ -26,6 +26,7 @@ hosts `schedules.firing`, at the same three seams and out of the same divided st
 | `adapters` | finding the program behind a channel, and the two questions asked of it |
 | `credentials` | which name a channel's credential stands under, and the value behind it |
 | `arriving` | what came in, written where it can be read again |
+| `answer_keys` | a key for answering one message, held in memory for the turn that answers it |
 | `files` | what a file may be called, where it lands, and when it is swept |
 | `delivery` | what goes out, split to what the platform will take |
 | `hosting` | starting an adapter, draining it, restarting it, and stopping it |

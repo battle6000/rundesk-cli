@@ -927,6 +927,83 @@ class RunningAProgramThatAnswers(support.Isolated):
         ended = programs.run([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], 10)
         self.assertEqual("0\n", ended.out)
 
+    def test_a_program_told_something_reads_it_and_then_reads_an_end(self):
+        # Both halves matter. A program handed a request but never an end-of-file waits for more,
+        # and the whole run then spends its ceiling waiting for a program that has already answered
+        # everything it was asked.
+        ended = programs.run(
+            [sys.executable, "-c", "import sys; said = sys.stdin.read(); print(len(said), said)"],
+            10, telling='{"words": "invoice"}')
+        self.assertIsNone(ended.trouble)
+        self.assertEqual('20 {"words": "invoice"}', ended.out.strip())
+
+    def test_said_nothing_and_said_empty_are_different_inputs(self):
+        # `None` is the closed input every caller had before this argument existed; `""` is a pipe
+        # carrying nothing and then closing, which a program waiting for a request can tell apart
+        # from one it may not read at all.
+        told = programs.run([sys.executable, "-c", "import sys; print(sys.stdin.isatty(), end='')"],
+                            10, telling="")
+        self.assertEqual("False", told.out)
+        self.assertIsNone(told.trouble)
+
+    def test_a_program_that_never_reads_its_input_is_still_answered(self):
+        # The request is written before the wait and fits the pipe, so a program that ignores its
+        # input entirely neither blocks this side nor is held up by it.
+        ended = programs.run([sys.executable, "-c", "print('ignored you')"], 10,
+                             telling="x" * 4096)
+        self.assertIsNone(ended.trouble)
+        self.assertEqual("ignored you", ended.out.strip())
+
+    def test_a_program_that_exited_before_being_told_is_its_own_answer(self):
+        """Writing into a closed pipe raises, and the program's own exit code is what a caller acts on.
+
+        **The write is forced rather than left to a buffer**, which is what makes this exercise the
+        path it is named for: a few kilobytes sit in the `TextIOWrapper` and are flushed by the
+        close long after the program has gone, so the case went green without a broken pipe ever
+        happening. Past `TOLD_AT_MOST` bytes the write itself reaches the pipe, and a program that
+        exited first breaks it.
+        """
+        ended = programs.run([sys.executable, "-c", "import sys; sys.exit(2)"], 10,
+                             telling="x" * (programs.TOLD_AT_MOST - 1))
+        self.assertIsNone(ended.trouble)
+        self.assertEqual(2, ended.code)
+
+    def test_more_than_can_be_handed_over_is_refused_rather_than_attempted(self):
+        ended = programs.run([sys.executable, "-c", "pass"], 10,
+                             telling="x" * (programs.TOLD_AT_MOST + 1))
+        self.assertIsNone(ended.code)
+        self.assertIn(programs.TOO_MUCH_TO_TELL, ended.trouble)
+
+    def test_an_answer_larger_than_a_pipe_holds_arrives_whole(self):
+        """The failure this drained: a program obeying the contract, blamed for the transport.
+
+        A pipe nobody is reading fills at about 64 KiB on this platform, and the program writing
+        into it then blocks for ever. Waiting first and reading afterwards turned that into `would
+        not finish` about a program that had finished everything except its last write — and a
+        channel adapter answering a `search` inside the ceilings `channels.adapters` publishes is
+        allowed to print several times that much.
+        """
+        for size in (60_000, 100_000, 1_000_000):
+            with self.subTest(size=size):
+                ended = programs.run([sys.executable, "-c", f"print('x' * {size})"], 10)
+                self.assertIsNone(ended.trouble)
+                self.assertEqual(size + 1, len(ended.out))
+
+    def test_a_program_that_never_stops_printing_is_bounded_rather_than_believed(self):
+        # Bounded *and* still read: stopping at the bound would put back the full pipe the drain
+        # exists to prevent, and keeping everything would let a program exhaust this process.
+        ended = programs.run([sys.executable, "-c", "\nwhile True: print('y' * 4096)"], 2)
+        self.assertIn(programs.WOULD_NOT_FINISH, ended.trouble)
+        self.assertEqual(programs.SAID_AT_MOST, len(ended.out))
+
+    def test_the_largest_request_that_may_be_handed_over_still_reaches_a_reader(self):
+        # The ceiling is the number that could deadlock, so it is the one worth exercising.
+        said = "x" * programs.TOLD_AT_MOST
+        ended = programs.run(
+            [sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], 10, telling=said)
+        self.assertIsNone(ended.trouble)
+        self.assertEqual(str(programs.TOLD_AT_MOST), ended.out.strip())
+
     def test_what_it_wrote_to_the_error_stream_is_kept_apart(self):
         ended = programs.run([sys.executable, "-c", "import sys; sys.stderr.write('wrong')"], 10)
         self.assertEqual("", ended.out)
@@ -1009,6 +1086,22 @@ class AProgramThatKeepsRunning(support.Isolated):
         pid = self.given_running("import time; time.sleep(30)")
         self.assertTrue(programs.alive(pid))
 
+    def test_finished_can_be_observed_without_consuming_the_exit_status(self):
+        pid = self.given_running("raise SystemExit(7)")
+        self.assertTrue(support.waited_until(
+            lambda: programs.ready_to_collect(pid), self.PATIENCE))
+
+        ended = programs.collected(pid)
+        self.started.remove(pid)
+
+        self.assertTrue(ended.over)
+        self.assertEqual(7, ended.code)
+
+    def test_a_running_or_unrelated_process_is_not_ready_to_collect(self):
+        pid = self.given_running("import time; time.sleep(30)")
+        self.assertFalse(programs.ready_to_collect(pid))
+        self.assertFalse(programs.ready_to_collect(os.getpid()))
+
     def test_what_it_says_is_appended_to_the_log(self):
         self.given_running("print('the gateway is up')")
         self.assertTrue(support.waited_until(
@@ -1052,8 +1145,10 @@ class AProgramThatKeepsRunning(support.Isolated):
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
             f"pathlib.Path({str(marker)!r}).write_text(str(child.pid))\n"
             "time.sleep(60)\n")
-        self.assertTrue(support.waited_until(marker.exists, self.PATIENCE),
-                        "the child never started")
+        # `write_text` creates the file before it writes the pid, so existing is not yet saying.
+        self.assertTrue(support.waited_until(
+            lambda: marker.exists() and marker.read_text().isdigit(), self.PATIENCE),
+            "the child never started")
         child = int(marker.read_text())
         self.assertTrue(programs.alive(child))
 
@@ -1099,20 +1194,32 @@ class AProgramThatKeepsRunning(support.Isolated):
         self.assertFalse(programs.alive(pid))
 
     def test_a_child_that_exited_is_reaped_rather_than_left_a_zombie(self):
-        # The surprising half is asserted first, because it is the reason `stop` reaps at all: a
-        # child that has already exited is *still there* until somebody collects it, and a zombie
-        # answers signal 0 exactly like a running process. A stop that only watched would wait out
-        # its whole ceiling and then report a program still running that had exited immediately.
-        #
-        # This case caught its own predecessor: written as "wait until it is not alive", it could
-        # never come true, and it had been passing only because the condition was mistyped into one
-        # that was always true.
-        pid = self.given_running("pass")
-        self.assertTrue(programs.alive(pid))
+        # Hold the child until liveness is checked: `alive` reaps an exited child, so it cannot
+        # establish the zombie precondition. Observe that state without consuming its status.
+        readable, writable = os.pipe()
+        try:
+            pid = programs.start(
+                [sys.executable, "-c", f"import os; os.read({readable}, 1)"],
+                self.log, holding=(readable,))
+            self.started.append(pid)
+            self.assertTrue(programs.alive(pid))
+            os.write(writable, b"x")
+        finally:
+            os.close(readable)
+            os.close(writable)
+
+        self.assertTrue(support.waited_until(
+            lambda: programs.run(["ps", "-o", "stat=", "-p", str(pid)],
+                                 self.PATIENCE).out.strip().startswith("Z"),
+            self.PATIENCE), "the released child never became a zombie")
+        os.kill(pid, 0)  # A zombie still answers signal 0 until its parent collects it.
 
         self.assertEqual("", programs.stop(pid, 2.0, 1.0),
                          "a program that has already gone is the state that was asked for")
 
+        # Ask before `alive`, or that call could hide a stop that left the child unreaped.
+        with self.assertRaises(ChildProcessError, msg="stop left the child waitable"):
+            os.waitpid(pid, os.WNOHANG)
         self.assertFalse(programs.alive(pid), "it was left in the table")
 
     def test_a_survivor_in_the_group_is_not_a_clean_stop(self):
@@ -1138,6 +1245,61 @@ class AProgramThatKeepsRunning(support.Isolated):
         # Nothing may be left in the group once this has said it stopped.
         with self.assertRaises(ProcessLookupError):
             os.killpg(pid, 0)
+
+    def test_a_refused_signal_after_leader_exit_still_stops_the_surviving_group(self):
+        ready = self.home / "the-survivor-is-ready"
+        pid = self.given_running(
+            "import subprocess, sys, pathlib, time, os\n"
+            "subprocess.Popen([sys.executable, '-c',\n"
+            "  \"import signal, time, pathlib;\"\n"
+            "  \"signal.signal(signal.SIGTERM, signal.SIG_IGN);\"\n"
+            f"  \"pathlib.Path({str(ready)!r}).write_text('ready');\"\n"
+            "  \"time.sleep(60)\"])\n"
+            f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.01)\n"
+            "os._exit(7)\n")
+        self.assertTrue(support.waited_until(
+            lambda: programs.run(["ps", "-o", "stat=", "-p", str(pid)],
+                                 self.PATIENCE).out.strip().startswith("Z"),
+            self.PATIENCE), "the leader never exited")
+        killpg = os.killpg
+        signals = []
+
+        def signalling(group, how):
+            signals.append(how)
+            if len(signals) == 1:
+                raise PermissionError("unreaped leader")
+            return killpg(group, how)
+
+        with mock.patch.object(programs.os, "killpg", side_effect=signalling):
+            self.assertEqual("", programs.stop(pid, 0.3, 3.0))
+
+        self.assertEqual([programs.GENTLY, programs.GENTLY], signals[:2])
+        self.assertIn(programs.FIRMLY, signals, "the survivor was never told to stop")
+        with self.assertRaises(ChildProcessError, msg="stop left the leader waitable"):
+            os.waitpid(pid, os.WNOHANG)
+        with self.assertRaises(ProcessLookupError, msg="stop abandoned the surviving group"):
+            killpg(pid, 0)
+
+    def test_a_genuine_signal_refusal_is_reported_with_a_live_or_collected_leader(self):
+        for exited in (False, True):
+            with self.subTest(exited=exited):
+                pid = self.given_running(
+                    "raise SystemExit(78)" if exited else "import time; time.sleep(60)")
+                if exited:
+                    self.assertTrue(support.waited_until(
+                        lambda pid=pid: programs.ready_to_collect(pid), self.PATIENCE))
+                with mock.patch.object(programs.os, "killpg",
+                                       side_effect=PermissionError("genuine refusal")) as sending:
+                    why = programs.stop(pid, 0.3, 1.0)
+                self.assertIn("could not be signalled", why)
+                self.assertIn("genuine refusal", why)
+                self.assertEqual(2 if exited else 1, sending.call_count,
+                                 "only an exited leader earns one retry")
+                if not exited:
+                    self.assertTrue(programs.alive(pid), "a refused stop killed the leader")
+                else:
+                    self.assertEqual(programs.Collected(True, 78), programs.collected(pid),
+                                     "a refused stop consumed the child's terminal status")
 
     def test_a_child_that_exited_on_its_own_stops_reading_as_alive(self):
         # Without collecting it, `alive` answers True for ever: a zombie answers signal 0 exactly

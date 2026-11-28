@@ -22,6 +22,7 @@ import support
 from rundesk.agents import directory, records
 from rundesk.channels import hosting
 from rundesk.channels import kept as channels
+from rundesk.commands import agents as agents_command
 from rundesk.core import paths
 from rundesk.exits import FAILED, OK, USAGE
 from rundesk.schedules import firing, kept
@@ -40,6 +41,83 @@ class Listing(support.Isolated):
         self.assertIn("no agents yet", out)
         self.assertIn("rundesk agents add <agent> --provider <provider>", out)
 
+    def test_json_is_one_versioned_document_when_there_are_no_agents(self):
+        code, out, err = self.rundesk("agents", "--json")
+
+        self.assertEqual(OK, code, err)
+        self.assertEqual({"schema_version": 1, "agents": []}, json.loads(out))
+        self.assertEqual(1, len(out.splitlines()))
+
+    def test_json_keeps_configuration_typed_for_a_local_consumer(self):
+        for name in ("cole", "forge"):
+            self.rundesk("agents", "add", name, "--provider", "claude")
+        self.rundesk("agents", "configure", "cole", "--delegate-to", "forge",
+                     "--self-improve", "off")
+        records.stated(directory.records("cole"), {"describes": "Owns\nreview."})
+
+        code, out, err = self.rundesk("agents", "list", "--json")
+
+        self.assertEqual(OK, code, err)
+        said = json.loads(out)
+        self.assertEqual(1, said["schema_version"])
+        cole = next(one for one in said["agents"] if one["name"] == "cole")
+        self.assertEqual({"name": "claude", "alias": None}, cole["provider"])
+        self.assertEqual({"status": "available", "value": "Owns review."},
+                         cole["description"])
+        self.assertEqual({"scope": "allowlist", "agents": ["forge"]}, cole["delegation"])
+        self.assertIs(False, cole["self_improve"])
+        self.assertEqual("readable", cole["record_status"])
+
+    def test_json_keeps_none_any_and_unavailable_records_distinct(self):
+        for name in ("any", "none"):
+            self.rundesk("agents", "add", name, "--provider", "claude")
+        self.rundesk("agents", "configure", "none", "--delegate-to-none")
+        with mock.patch.object(directory, "known", return_value=["any", "ghost", "none"]):
+            code, out, err = self.rundesk("agents", "--json")
+
+        self.assertEqual(OK, code, err)
+        agents = {one["name"]: one for one in json.loads(out)["agents"]}
+        self.assertEqual("any", agents["any"]["delegation"]["scope"])
+        self.assertEqual("none", agents["none"]["delegation"]["scope"])
+        self.assertEqual("not_found", agents["ghost"]["record_status"])
+        self.assertIsNone(agents["ghost"]["provider"])
+
+    def test_json_keeps_every_description_state_distinct(self):
+        # R-JSON-2. Not described, empty, and available are three answers a table shows as three
+        # words; a consumer reading the document has to be able to tell them apart the same way.
+        self.rundesk("agents", "add", "none", "--provider", "claude")
+        self.rundesk("agents", "add", "empty", "--provider", "claude", "--describes", "Set.")
+        self.rundesk("agents", "add", "said", "--provider", "claude", "--describes", "Owns it.")
+        records.stated(directory.records("empty"), {"describes": ""})
+
+        code, out, err = self.rundesk("agents", "--json")
+
+        self.assertEqual(OK, code, err)
+        agents = {one["name"]: one for one in json.loads(out)["agents"]}
+        self.assertEqual({"status": "not_described", "value": None}, agents["none"]["description"])
+        self.assertEqual({"status": "empty", "value": ""}, agents["empty"]["description"])
+        self.assertEqual({"status": "available", "value": "Owns it."}, agents["said"]["description"])
+
+    def test_json_says_a_legacy_record_has_no_description_column(self):
+        with mock.patch("rundesk.commands.agents.records.read", return_value={
+                "provider_name": "claude", "self_improve": 1, "delegates_to": None}):
+            self.assertEqual({"status": "unavailable", "value": None},
+                             agents_command._json_agent("legacy")["description"])
+
+    def test_json_says_a_record_that_cannot_be_read_is_unreadable(self):
+        # The directory is on the disk and something has to be done about it — the same reason the
+        # table says `cannot be read` rather than leaving the agent out.
+        self.rundesk("agents", "add", "cole", "--provider", "claude")
+        directory.records("cole").write_bytes(b"not a database at all")
+
+        code, out, err = self.rundesk("agents", "--json")
+
+        self.assertEqual(OK, code, err)
+        cole = next(one for one in json.loads(out)["agents"] if one["name"] == "cole")
+        self.assertEqual("unreadable", cole["record_status"])
+        self.assertIsNone(cole["provider"])
+        self.assertIsNone(cole["delegation"])
+
     def test_where_they_stand_is_said_even_when_there_are_none(self):
         # "No agents" and "no agents *here*" are different things to learn.
         _, out, _ = self.rundesk("agents")
@@ -54,14 +132,52 @@ class Listing(support.Isolated):
         self.assertIn("cole", out)
         self.assertIn("claude", out)
 
-    def test_it_splits_domain_agents_from_specialists(self):
-        self.rundesk("agents", "add", "cole", "--provider", "claude")
-        self.rundesk("agents", "add", "forge", "--provider", "claude",
-                     "--role", "specialist")
+    def test_it_lists_the_stored_delegation_description_without_reformatting_punctuation(self):
+        self.rundesk("agents", "add", "cole", "--provider", "claude",
+                     "--describes", "Owns *billing* | review.")
         code, out, err = self.rundesk("agents")
         self.assertEqual(OK, code, err)
-        self.assertLess(out.index("Domain agents"), out.index("cole"))
-        self.assertLess(out.index("Specialist agents"), out.index("forge"))
+        self.assertIn("DESCRIPTION", out)
+        self.assertIn("Owns *billing* | review.", out)
+
+    def test_a_maximum_length_multiline_description_remains_one_table_row(self):
+        description = "A" * 99 + "\n" + "B" * 100
+        self.assertEqual(200, len(description))
+        self.rundesk("agents", "add", "cole", "--provider", "claude",
+                     "--describes", description)
+
+        code, out, err = self.rundesk("agents")
+
+        self.assertEqual(OK, code, err)
+        rows = [line for line in out.splitlines() if line.startswith("cole ")]
+        self.assertEqual(1, len(rows))
+        self.assertIn("A" * 99 + " " + "B" * 100, rows[0])
+
+    def test_it_distinguishes_unset_and_empty_descriptions(self):
+        self.rundesk("agents", "add", "none", "--provider", "claude")
+        self.rundesk("agents", "add", "empty", "--provider", "claude", "--describes", "Set.")
+        records.stated(directory.records("empty"), {"describes": ""})
+        code, out, err = self.rundesk("agents")
+        self.assertEqual(OK, code, err)
+        rows = {line.split()[0]: line for line in out.splitlines()
+                if line.startswith(("empty ", "none "))}
+        self.assertIn("empty description", rows["empty"])
+        self.assertIn("not described", rows["none"])
+
+    def test_it_marks_a_description_column_missing_from_legacy_records(self):
+        with mock.patch("rundesk.commands.agents.records.read", return_value={
+                "provider_name": "claude", "self_improve": 1, "delegates_to": None}):
+            self.assertEqual("not available", agents_command._configuration_of("legacy")[1])
+
+    def test_it_lists_all_agents_in_one_table(self):
+        self.rundesk("agents", "add", "cole", "--provider", "claude")
+        self.rundesk("agents", "add", "forge", "--provider", "claude")
+        code, out, err = self.rundesk("agents")
+        self.assertEqual(OK, code, err)
+        self.assertEqual(1, out.count("AGENT"))
+        self.assertNotIn("Domain agents", out)
+        self.assertNotIn("Specialist agents", out)
+        self.assertLess(out.index("cole"), out.index("forge"))
 
     def test_it_lists_whether_each_agent_self_improves(self):
         self.rundesk("agents", "add", "cole", "--provider", "claude")
@@ -170,18 +286,21 @@ class Adding(support.Isolated):
             self.assertIn(one, out, f"the line naming {one} is not there")
         self.assertIn("plans/, research/, scripts/, retros/, tasks/", out)
 
-    def test_it_is_given_the_skill_it_operates_this_install_with(self):
-        # Shipped, undeletable as a catalog, and held by nobody was the state this closes: an agent
-        # that cannot operate the install running it answers questions about this machine by
-        # guessing, and that reads as a model being unhelpful rather than as a skill nobody granted.
+    def test_a_new_agent_is_given_the_delegation_skill_its_default_scope_needs(self):
+        # A new agent is unrestricted, so its two default grants match its actual capabilities:
+        # operating the install and deciding, briefing, and reviewing named delegation.
         catalogs.place_bundled()
         code, out, _ = self.rundesk("agents", "add", "cole", "--provider", "claude")
         self.assertEqual(OK, code)
         self.assertIn(library.REQUIRED, out)
         self.assertIsNotNone(grants.holding("cole", library.REQUIRED_SKILL))
+        self.assertIn(library.DELEGATING, out)
+        self.assertIsNotNone(grants.holding("cole", library.DELEGATING_SKILL))
         # And where a brain looks, not merely in the agent's own directory.
-        self.assertTrue((directory.home("cole") / ".claude" / "skills"
-                         / library.REQUIRED_SKILL).is_symlink())
+        for skill in (library.REQUIRED_SKILL, library.DELEGATING_SKILL):
+            with self.subTest(skill=skill):
+                self.assertTrue((directory.home("cole") / ".claude" / "skills"
+                                 / skill).is_symlink())
 
     def test_an_install_with_no_catalog_still_makes_the_agent_and_says_what_gives_it_one(self):
         # The grant is best-effort and may never fail the agent. An install whose catalogs have not
@@ -199,18 +318,11 @@ class Adding(support.Isolated):
         self.assertTrue(directory.home("cole").is_dir())
         self.assertTrue(directory.logs("cole").is_dir())
 
-    def test_role_defaults_to_domain_and_accepts_exactly_specialist(self):
-        self.assertEqual(OK, self.rundesk(
-            "agents", "add", "cole", "--provider", "claude")[0])
-        self.assertEqual("domain", records.read(directory.records("cole"))["role"])
-        self.assertEqual(OK, self.rundesk(
-            "agents", "add", "forge", "--provider", "claude",
-            "--role", "specialist")[0])
-        self.assertEqual("specialist", records.read(directory.records("forge"))["role"])
+    def test_role_is_not_an_add_option(self):
         code, _, _ = self.rundesk(
-            "agents", "add", "bad", "--provider", "claude", "--role", "owner")
+            "agents", "add", "cole", "--provider", "claude", "--role", "specialist")
         self.assertEqual(USAGE, code)
-        self.assertNotIn("bad", directory.known())
+        self.assertNotIn("cole", directory.known())
 
     def test_it_says_out_loud_that_the_provider_is_not_proven(self):
         # **Adding an agent checks nothing about its brain**, and it must not look as though it
@@ -316,29 +428,11 @@ class Configuring(support.Isolated):
         self.assertIn("rundesk agents configure cole --provider <provider>", err)
         self.assertIn("nothing was changed", err)
 
-    def test_role_changes_without_replacing_custom_rules(self):
-        agents = directory.home("cole") / "AGENTS.md"
-        claude = directory.home("cole") / "CLAUDE.md"
-        agents.write_text("custom agents\n", encoding="utf-8")
-        claude.write_text("custom claude\n", encoding="utf-8")
-
-        code, out, err = self.rundesk(
-            "agents", "configure", "cole", "--role", "specialist")
-
-        self.assertEqual(OK, code, err)
-        self.assertIn("role is now specialist", out)
-        self.assertIn("were not changed", out)
-        self.assertEqual("specialist", records.read(directory.records("cole"))["role"])
-        self.assertEqual("custom agents\n", agents.read_text(encoding="utf-8"))
-        self.assertEqual("custom claude\n", claude.read_text(encoding="utf-8"))
-
-    def test_an_invalid_role_changes_nothing(self):
+    def test_role_is_not_a_configure_option(self):
         code, _, _ = self.rundesk(
-            "agents", "configure", "cole", "--provider", "openai", "--role", "owner")
+            "agents", "configure", "cole", "--provider", "openai", "--role", "specialist")
         self.assertEqual(USAGE, code)
-        settled = records.read(directory.records("cole"))
-        self.assertEqual("domain", settled["role"])
-        self.assertEqual("claude", settled["provider_name"])
+        self.assertEqual("claude", records.read(directory.records("cole"))["provider_name"])
 
     def test_an_agent_that_is_not_there_is_refused(self):
         code, _, err = self.rundesk("agents", "configure", "nobody", "--provider", "openai")
@@ -413,6 +507,7 @@ class Configuring(support.Isolated):
         self.assertRegex(out, r"yes\s+or no")
 
     def test_repeated_delegate_targets_replace_the_scope_as_one_setting(self):
+        catalogs.place_bundled()
         for name in ("forge", "trace"):
             self.rundesk("agents", "add", name, "--provider", "claude")
 
@@ -425,19 +520,42 @@ class Configuring(support.Isolated):
         self.assertIn("trace", out)
         settled = json.loads(records.read(directory.records("cole"))["delegates_to"])
         self.assertEqual({"forge", "trace"}, set(settled))
+        self.assertIsNotNone(grants.holding("cole", library.DELEGATING_SKILL))
 
-    def test_delegate_to_none_makes_an_agent_inbound_only(self):
+    def test_delegate_to_none_removes_the_delegation_skill(self):
+        catalogs.place_bundled()
+        grants.granted("cole", library.look_up(library.DELEGATING))
         code, out, err = self.rundesk(
             "agents", "configure", "cole", "--delegate-to-none")
 
         self.assertEqual(OK, code, err)
         self.assertIn("may not delegate to another named agent now", out)
+        self.assertIn("removed while named delegation is disabled", out)
         self.assertEqual([], json.loads(
             records.read(directory.records("cole"))["delegates_to"]))
+        self.assertIsNone(grants.holding("cole", library.DELEGATING_SKILL))
+        presented = (directory.home("cole") / ".claude" / "skills"
+                     / library.DELEGATING_SKILL)
+        self.assertFalse(presented.exists() or presented.is_symlink())
 
-    def test_delegate_to_any_restores_the_compatible_default(self):
+    def test_delegate_to_none_leaves_an_owner_skill_of_that_name_alone(self):
+        theirs = grants.where("cole") / library.DELEGATING_SKILL
+        theirs.mkdir(parents=True)
+        declaration = theirs / library.DECLARED
+        declaration.write_text("owner data\n", encoding="utf-8")
+
+        code, out, err = self.rundesk(
+            "agents", "configure", "cole", "--delegate-to-none")
+
+        self.assertEqual(OK, code, err)
+        self.assertIn("not the bundled delegation grant", out)
+        self.assertIn("left alone", out)
+        self.assertEqual("owner data\n", declaration.read_text(encoding="utf-8"))
+
+    def test_delegate_to_any_restores_the_delegation_skill(self):
         self.assertEqual(OK, self.rundesk(
             "agents", "configure", "cole", "--delegate-to-none")[0])
+        catalogs.place_bundled()
 
         code, out, err = self.rundesk(
             "agents", "configure", "cole", "--delegate-to-any")
@@ -445,8 +563,10 @@ class Configuring(support.Isolated):
         self.assertEqual(OK, code, err)
         self.assertIn("any", out)
         self.assertIsNone(records.read(directory.records("cole"))["delegates_to"])
+        self.assertIsNotNone(grants.holding("cole", library.DELEGATING_SKILL))
 
     def test_an_unknown_delegate_target_refuses_every_named_change(self):
+        catalogs.place_bundled()
         code, out, err = self.rundesk(
             "agents", "configure", "cole", "--provider", "openai",
             "--delegate-to", "not-an-agent")
@@ -457,6 +577,7 @@ class Configuring(support.Isolated):
         settled = records.read(directory.records("cole"))
         self.assertEqual("claude", settled["provider_name"])
         self.assertIsNone(settled["delegates_to"])
+        self.assertIsNone(grants.holding("cole", library.DELEGATING_SKILL))
 
     def test_an_agent_cannot_put_itself_in_its_delegate_scope(self):
         code, out, err = self.rundesk(
