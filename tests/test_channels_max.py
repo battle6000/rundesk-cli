@@ -1246,6 +1246,7 @@ class AWakeSocket(Scripted):
         self.handshake = 101
         self.subscribes = True
         self.pongs = True
+        self.drop_after_subscribe = False
         self.served = threading.Event()
         self.addCleanup(self.served.set)
         self.said_wake = {"path": "/channel/wake/app/synthetic-key", "channel": self.CHANNEL,
@@ -1294,6 +1295,8 @@ class AWakeSocket(Scripted):
                     and said["data"] == {"channel": self.CHANNEL, "auth": self.SIGNED}):
                 peer.send({"event": "pusher_internal:subscription_succeeded",
                            "channel": self.CHANNEL, "data": "{}"})
+                if self.drop_after_subscribe:
+                    peer.drop()
 
     def ring(self, **extra):
         self.peers[-1].send(dict({"event": "wake", "channel": self.CHANNEL,
@@ -1455,6 +1458,118 @@ class AWakeSocket(Scripted):
         self.until(lambda: len(self.upgrades) >= 2)
         self.until(self.core.subscribed.is_set)
         self.assertFalse(self.core.stopped.is_set())
+
+    def test_a_drop_as_the_backstop_is_chosen_still_returns_to_the_idle_pace(self):
+        # Review F1: the socket drops after a poll has read the inbox and before its wait begins.
+        self.core.idle_poll, self.core.backstop_poll = 0.2, 30
+        chosen = self.core.quiet
+        dropped = []
+
+        def quiet():
+            wait = chosen()
+            if wait == 30 and not dropped:
+                dropped.append(time.monotonic())
+                # Exactly what the socket's thread does the moment it drops.
+                self.core.subscribed.clear()
+                self.core.ring()
+            return wait
+
+        self.core.quiet = quiet
+        self.core.subscribed.set()
+        self.start("poll")
+        self.until(lambda: dropped)
+        polled = self.polls()
+        self.until(lambda: self.polls() >= polled + 2)
+        self.assertLess(time.monotonic() - dropped[0], 2.0, "the poll loop rested out the backstop")
+
+    def test_a_socket_that_subscribed_starts_its_backoff_over_when_it_drops(self):
+        # Review F2: each socket here subscribes and then drops; none of them is a failure to back off from.
+        self.drop_after_subscribe = True
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 4:
+                self.core.stopped.set()
+            return self.core.stopped.is_set()
+
+        wake = self.max.Wake(self.core, self.wake.said, chance=lambda: 1.0)
+        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+            self.ended(wake.run)
+        self.assertEqual([1, 1, 1, 1], waits)
+        self.assertEqual(4, len(self.upgrades))
+
+    def test_retry_after_and_a_paused_binding_are_waited_out_whatever_rings(self):
+        answers = [(503, {}, {"Retry-After": "7"}), (403, {"binding": "inactive"}, {})]
+        self.script = (lambda route, body: answers.pop(0) if route == "inbox" and answers
+                       else AWakeSocket.reply(self, route, body))
+        self.core.idle_poll = 5
+        self.core.subscribed.set()
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            self.core.ring()
+            if len(waits) == 2:
+                self.core.stopped.set()
+            return self.core.stopped.is_set()
+
+        self.core.ring()
+        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+            self.ended(self.core.poll)
+        self.assertEqual([7.0, 5], waits)
+
+    def test_a_subscribed_socket_relaxes_the_idle_poll_to_the_backstop(self):
+        self.core.idle_poll, self.core.backstop_poll = 0.05, 0.6
+        self.core.subscribed.set()
+        stamps = []
+
+        def reply(route, body):
+            if route == "inbox":
+                stamps.append(time.monotonic())
+            return AWakeSocket.reply(self, route, body)
+
+        self.script = reply
+        self.start("poll")
+        self.until(lambda: len(stamps) >= 3)
+        backstop = [b - a for a, b in zip(stamps, stamps[1:])]
+        self.assertTrue(all(gap >= 0.55 for gap in backstop), backstop)
+        self.core.subscribed.clear()
+        self.core.ring()
+        down = len(stamps)
+        self.until(lambda: len(stamps) >= down + 4)
+        idle = [b - a for a, b in zip(stamps[down:], stamps[down + 1:])]
+        self.assertTrue(all(gap < 0.4 for gap in idle), idle)
+
+    def test_the_adapter_process_opens_the_wake_that_check_describes(self):
+        executable = self.home / "data" / "adapters" / "max"
+        executable.parent.mkdir(parents=True)
+        shutil.copy2(support.CHECKOUT / "src" / "channels" / "max", executable)
+        channel = self.home / "data" / "agents" / "synthetic" / "channels" / "max"
+
+        def reply(route, body):
+            status, answer, headers = AWakeSocket.reply(self, route, body)
+            return (status, dict(answer, wake=self.said_wake), headers) if route == "check" else (status, answer, headers)
+
+        self.script = reply
+        env = dict(os.environ, RUNDESK_HOME=str(self.home), RUNDESK_CHANNEL_HOME=str(channel),
+                   RUNDESK_SETTINGS=json.dumps({"endpoint": self.endpoint}), MAX_CHANNEL_SECRET="synthetic-secret")
+        process = subprocess.Popen([sys.executable, "-B", str(executable), "serve"], env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.until(lambda: any(s.get("event") == "pusher:subscribe" for s in self.client_said))
+            time.sleep(0.5)
+            before = self.polls()
+            self.ring()
+            self.until(lambda: self.polls() >= before + 1)
+            process.stdin.write(b'{"do":"stop"}\n')
+            process.stdin.flush()
+            out, err = process.communicate(timeout=5)
+            self.assertEqual(0, process.returncode, (out, err))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
 
     def test_only_a_described_wake_is_used(self):
         endpoint = self.endpoint

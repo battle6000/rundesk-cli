@@ -139,7 +139,7 @@ stdin draining run independently, so a delayed post cannot block a steering mess
 When `check` describes a `wake`, the adapter also holds one Pusher-protocol websocket per binding
 (standard library, `wss://` on the endpoint's own host). It subscribes to the binding's private
 channel with a signature from `POST wake/auth`, using the same bearer secret. A `wake` event is a
-doorbell: it only makes the adapter read the inbox now. Nothing the socket carries is read, so the
+doorbell: it only makes the adapter read the inbox now. Nothing a wake carries is read, so the
 inbox stays the only source of messages, and a missed or repeated wake costs time, never
 correctness. Wakes coalesce: one poll is in flight at most, with one more queued. While the socket
 is subscribed, the idle poll relaxes to a fifteen-second backstop. A drop puts the two-second pace

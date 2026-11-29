@@ -803,15 +803,17 @@ class Core:
     def ring(self) -> None:
         self.bell.set()
 
-    def rest(self, delay: float) -> None:
-        """Wait out one poll delay; a wake ends it early.
+    def rest(self, delay: float, quiet: bool = False) -> None:
+        """Wait out one poll delay, or the quiet one when `quiet`; a ring ends it early.
 
-        Without a subscribed wake socket this is the stop event's own wait, exactly as before wakes.
+        The quiet wait is chosen here, as the wait starts, so a socket that drops between a poll and
+        its wait can never leave the loop resting out the backstop. Without a subscribed wake socket
+        this is the stop event's own wait, exactly as before wakes.
         """
         if not self.subscribed.is_set():
-            self.stopped.wait(delay)
+            self.stopped.wait(self.idle_poll if quiet else delay)
             return
-        until = time.monotonic() + delay
+        until = time.monotonic() + (self.quiet() if quiet else delay)
         while not self.stopped.is_set():
             left = until - time.monotonic()
             if self.bell.wait(min(0.2, max(0.0, left))):
@@ -824,7 +826,7 @@ class Core:
         while not self.stopped.is_set():
             delay = self.active_poll
             # Max's own Retry-After and a paused binding are waited out whatever rings.
-            told = False
+            told = quiet = False
             try:
                 status, body, headers = self.client.request("GET", "inbox")
                 if status in {401, 410}:
@@ -835,8 +837,7 @@ class Core:
                         self.ready = True
                     fresh = self.inbox(body) if status == 200 else False
                     with self.lock:
-                        busy = fresh or self.open_work or self.pending
-                    delay = self.active_poll if busy else self.quiet()
+                        quiet = not (fresh or self.open_work or self.pending)
                 elif status == 503 or status >= 500 or status == 429:
                     delay, told = retry_after(headers), True
                 elif paused(status, body):
@@ -852,7 +853,7 @@ class Core:
             if told:
                 self.stopped.wait(delay)
             else:
-                self.rest(delay)
+                self.rest(delay, quiet)
 
     def inbox(self, body: Dict[str, Any]) -> bool:
         fresh = False
@@ -1100,6 +1101,8 @@ class Wake:
         self.core, self.said, self.chance = core, said, chance
         #: Seconds of silence before a ping; Max's activity_timeout lowers it.
         self.silence = 120.0
+        #: Whether the current socket subscribed; a drop after that starts backoff over.
+        self.held = False
 
     def url(self) -> str:
         split = urllib.parse.urlsplit(self.core.client.base)
@@ -1112,9 +1115,9 @@ class Wake:
         chance = random.random if self.chance is None else self.chance
         attempt = 0
         while not self.core.stopped.is_set():
+            self.held = False
             try:
-                if self.session():
-                    attempt = 0
+                self.session()
             except WakeOff as why:
                 self.core.note("Max wake-up is off for this binding (%s); polling only" % why)
                 return
@@ -1128,6 +1131,9 @@ class Wake:
                     self.core.subscribed.clear()
                     # A poll resting out the backstop returns to the idle pace at once.
                     self.core.ring()
+            if self.held:
+                # A socket that subscribed was healthy: its drop starts a new outage.
+                attempt = 0
             if self.core.stopped.wait(wake_wait(attempt, chance())):
                 return
             attempt += 1
@@ -1147,8 +1153,8 @@ class Wake:
             return event
         raise EOFError("stopping")
 
-    def session(self) -> bool:
-        """One socket's life. True when it had subscribed before it ended."""
+    def session(self) -> None:
+        """One socket's life, until it ends by an exception or the adapter stops."""
         sock = Socket(self.url())
         subscribed = False
         try:
@@ -1188,7 +1194,7 @@ class Wake:
                 elif event.get("channel") != channel:
                     continue
                 elif name == "pusher_internal:subscription_succeeded":
-                    subscribed = True
+                    subscribed = self.held = True
                     self.core.subscribed.set()
                     # Anything queued while the socket was down is read now.
                     self.core.ring()
