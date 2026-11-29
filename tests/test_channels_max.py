@@ -1,5 +1,7 @@
 """The isolated Max core: durable ordering and independently progressing pipes/polls."""
 
+import base64
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -7,6 +9,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -160,6 +163,9 @@ class Scripted(support.Isolated):
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path.startswith("/channel/wake/"):
+                    owner.upgrade(self)
+                    return
                 self.respond()
 
             def do_POST(self):
@@ -225,11 +231,23 @@ class Scripted(support.Isolated):
             self.threads.append(thread)
             thread.start()
 
+    def rests(self, wait):
+        """Hand `wait` each ordinary rest of the poll loop, as the delay that rest would wait out."""
+        core = self.core
+        return mock.patch.object(core, "rest", side_effect=lambda delay, quiet=False:
+                                 wait(core.quiet() if quiet else delay))
+
     def until(self, condition):
         deadline = time.monotonic() + 5
         while not condition() and time.monotonic() < deadline:
             threading.Event().wait(0.005)
         self.assertTrue(condition(), "calls=%r said=%r" % (self.calls, self.said))
+
+    def upgrade(self, handler):
+        # Only the wake tests serve a socket; elsewhere Max has none to offer.
+        handler.send_response(404)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
 
     def reply(self, route, body):
         if route == "streams":
@@ -272,7 +290,7 @@ class ScriptedCore(Scripted):
 
         self.script = reply
         self.core.active_poll, self.core.idle_poll = shipped.active_poll, shipped.idle_poll
-        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+        with self.rests(wait):
             self.core.poll()
         self.assertEqual([3, 2], waits)
 
@@ -286,7 +304,7 @@ class ScriptedCore(Scripted):
                 self.core.stopped.set()
 
         self.core.active_poll, self.core.idle_poll = 3, 2
-        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+        with self.rests(wait):
             self.core.poll()
         self.assertEqual([3, 3, 3], waits)
         self.assertEqual({"g:1"}, self.core.open_work)
@@ -314,7 +332,7 @@ class ScriptedCore(Scripted):
             return False
 
         self.core.active_poll, self.core.idle_poll = 3, 2
-        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+        with self.rests(wait):
             self.core.poll()
         open_waits = waits[:ended_at[0]]
         self.assertEqual({3}, set(open_waits))
@@ -1178,6 +1196,474 @@ class AdapterKillPoint(Scripted):
             self.assertFalse(self.core.inbox(self.run))
         kill.assert_not_called()
         self.assertFalse(self.marker.exists())
+
+
+class Peer:
+    """One adapter's socket as the scripted Pusher server holds it (RFC 6455 server side)."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.lock = threading.Lock()
+
+    def send(self, event, opcode=1):
+        payload = json.dumps(event).encode() if isinstance(event, dict) else event
+        head = bytes([0x80 | opcode])
+        n = len(payload)
+        head += bytes([n]) if n < 126 else bytes([126]) + n.to_bytes(2, "big")
+        with self.lock:
+            self.handler.wfile.write(head + payload)
+            self.handler.wfile.flush()
+
+    def read(self):
+        """The next client frame, unmasked, or None once the client has gone."""
+        try:
+            head = self.handler.rfile.read(2)
+            if len(head) < 2:
+                return None
+            if not head[1] & 0x80:
+                raise AssertionError("a client frame must be masked")
+            n = head[1] & 0x7F
+            if n == 126:
+                n = int.from_bytes(self.handler.rfile.read(2), "big")
+            elif n == 127:
+                n = int.from_bytes(self.handler.rfile.read(8), "big")
+            mask = self.handler.rfile.read(4)
+            data = self.handler.rfile.read(n)
+        except OSError:
+            return None
+        return head[0] & 0x0F, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+    def drop(self):
+        with contextlib.suppress(OSError):
+            self.handler.connection.shutdown(socket.SHUT_RDWR)
+
+
+class AWakeSocket(Scripted):
+    """r10 Part 2: the wake is a doorbell that only makes the adapter poll its inbox now."""
+
+    CHANNEL = "private-chat-binding.synthetic-tenant.7"
+    SIGNED = "synthetic-key:synthetic-signature"
+
+    def setUp(self):
+        super().setUp()
+        self.peers = []
+        self.upgrades = []
+        self.client_said = []
+        self.handshake = 101
+        self.subscribes = True
+        self.pongs = True
+        self.drop_after_subscribe = False
+        #: When set to an event, Max holds each subscription acknowledgement until it is set.
+        self.acknowledge = None
+        self.served = threading.Event()
+        self.addCleanup(self.served.set)
+        self.said_wake = {"path": "/channel/wake/app/synthetic-key", "channel": self.CHANNEL,
+                          "auth": "/channel/synthetic-tenant/wake/auth", "event": "wake"}
+        self.wake = self.max.Wake(self.core, self.max.a_wake(self.said_wake, self.endpoint))
+        # Only wakes may cause a poll here, so every inbox read below is one a wake asked for.
+        self.core.active_poll = self.core.idle_poll = self.core.backstop_poll = 30
+
+    def reply(self, route, body):
+        if route == "wake/auth":
+            if body.get("channel_name") != self.CHANNEL or not body.get("socket_id"):
+                return 403, {}, {}
+            return 200, {"auth": self.SIGNED}, {}
+        return super().reply(route, body)
+
+    def upgrade(self, handler):
+        self.upgrades.append(handler.path)
+        if self.handshake != 101:
+            handler.send_response(self.handshake)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        accept = base64.b64encode(hashlib.sha1(
+            (handler.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        handler.send_response(101)
+        handler.send_header("Upgrade", "websocket")
+        handler.send_header("Connection", "Upgrade")
+        handler.send_header("Sec-WebSocket-Accept", accept.decode())
+        handler.end_headers()
+        handler.wfile.flush()
+        peer = Peer(handler)
+        self.peers.append(peer)
+        peer.send({"event": "pusher:connection_established",
+                   "data": json.dumps({"socket_id": "123.456", "activity_timeout": 30})})
+        while True:
+            frame = peer.read()
+            if frame is None or frame[0] == 8:
+                return
+            if frame[0] != 1:
+                continue
+            said = json.loads(frame[1])
+            self.client_said.append(said)
+            if said.get("event") == "pusher:ping" and self.pongs:
+                peer.send({"event": "pusher:pong", "data": {}})
+            if (said.get("event") == "pusher:subscribe" and self.subscribes
+                    and said["data"] == {"channel": self.CHANNEL, "auth": self.SIGNED}):
+                if self.acknowledge is not None:
+                    self.acknowledge.wait(5)
+                peer.send({"event": "pusher_internal:subscription_succeeded",
+                           "channel": self.CHANNEL, "data": "{}"})
+                if self.drop_after_subscribe:
+                    peer.drop()
+
+    def ring(self, **extra):
+        self.peers[-1].send(dict({"event": "wake", "channel": self.CHANNEL,
+                                  "data": json.dumps({"seq": 1})}, **extra))
+
+    def polls(self):
+        return len([c for c in self.calls if c[0] == "inbox"])
+
+    def ended(self, target):
+        """Run `target` until it returns on its own; a socket that keeps trying fails here."""
+        runner = threading.Thread(target=target)
+        self.threads.append(runner)
+        runner.start()
+        runner.join(5)
+        self.assertFalse(runner.is_alive(), "%s kept going" % getattr(target, "__name__", target))
+
+    def subscribed(self):
+        self.threads.append(threading.Thread(target=self.wake.run))
+        self.threads[-1].start()
+        self.until(self.core.subscribed.is_set)
+        self.start("poll")
+        # Subscribing rang once, so after the first read another follows at once: anything queued
+        # while the socket was down is read now, not after the backstop.
+        self.until(lambda: self.polls() >= 2)
+        time.sleep(0.3)
+        return self.polls()
+
+    def answered_within(self, most):
+        """Ring once and require the inbox read it asks for within `most` seconds."""
+        before, rang = self.polls(), time.monotonic()
+        self.ring()
+        self.until(lambda: self.polls() > before)
+        self.assertLess(time.monotonic() - rang, most, "a wake waited for the poll timer")
+
+    def test_a_wake_polls_the_inbox_at_once(self):
+        before = self.subscribed()
+        self.assertEqual(before, self.polls())
+        rang = time.monotonic()
+        self.ring()
+        self.until(lambda: self.polls() == before + 1)
+        self.assertLess(time.monotonic() - rang, 1.0)
+        self.assertEqual("/channel/wake/app/synthetic-key", urllib.parse.urlsplit(self.upgrades[0]).path)
+        self.assertEqual("7", dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.upgrades[0]).query))["protocol"])
+        auth = [c for c in self.calls if c[0] == "wake/auth"]
+        self.assertEqual([({"socket_id": "123.456", "channel_name": self.CHANNEL}, "Bearer synthetic-secret")],
+                         [(c[1], c[2]) for c in auth])
+
+    def test_wakes_during_a_poll_coalesce_into_one_more_poll(self):
+        before = self.subscribed()
+        inside, leave = threading.Event(), threading.Event()
+        self.addCleanup(leave.set)
+
+        def reply(route, body):
+            if route == "inbox" and not leave.is_set():
+                inside.set()
+                leave.wait(5)
+            return AWakeSocket.reply(self, route, body)
+
+        self.script = reply
+        self.ring()
+        self.assertTrue(inside.wait(2))
+        for _ in range(5):
+            self.ring()
+        time.sleep(0.3)
+        self.assertEqual(before + 1, self.polls(), "only one poll is ever in flight")
+        leave.set()
+        self.until(lambda: self.polls() == before + 2)
+        time.sleep(0.6)
+        self.assertEqual(before + 2, self.polls(), "five wakes during a poll queue exactly one more")
+
+    def test_the_socket_never_carries_a_message(self):
+        before = self.subscribed()
+        self.ring(data=json.dumps({"runs": [{"run": 9, "attempt": 1, "conversation": "t1", "user": "m1",
+                                              "text": "words from the socket"}],
+                                    "commands": [{"say": "query", "query": "status", "user": "m1"}]}))
+        self.until(lambda: self.polls() == before + 1)
+        time.sleep(0.2)
+        self.assertEqual({}, self.core.pending)
+        self.assertFalse(any("words from the socket" in json.dumps(s) for s in self.said))
+        self.assertEqual([], [s for s in self.said if s.get("say") not in {"ready", "note"}])
+        # Another binding's channel, or another event, rings nothing here.
+        self.ring(channel="private-chat-binding.synthetic-tenant.8")
+        self.ring(event="App\\Events\\SomethingElse")
+        time.sleep(0.4)
+        self.assertEqual(before + 1, self.polls())
+        for written in self.home.rglob("*"):
+            if written.is_file():
+                self.assertNotIn(b"words from the socket", written.read_bytes(), written)
+
+    def test_a_dropped_socket_puts_the_two_second_idle_poll_back(self):
+        shipped = self.max.Core(self.client, self.journal, 0, self.said.append)
+        self.assertEqual((2, 15), (shipped.idle_poll, shipped.backstop_poll))
+        self.assertEqual(2, shipped.quiet())
+        self.core.idle_poll, self.core.backstop_poll = 2, 15
+        before = self.subscribed()
+        self.assertEqual(15, self.core.quiet())
+        self.handshake = 503
+        self.peers[-1].drop()
+        self.until(lambda: not self.core.subscribed.is_set())
+        self.assertEqual(2, self.core.quiet())
+        # The drop rings once, so the poll that was resting out the backstop now runs at the 2 s pace.
+        self.until(lambda: self.polls() >= before + 1)
+        self.assertFalse(self.core.stopped.is_set())
+
+    def test_reconnects_back_off_with_jitter_and_never_wait_over_a_minute(self):
+        most = [self.max.wake_wait(n, 1.0) for n in range(40)]
+        least = [self.max.wake_wait(n, 0.0) for n in range(40)]
+        self.assertEqual([1, 2, 4, 8, 16, 32, 60, 60], most[:8])
+        self.assertEqual(60, max(most))
+        self.assertEqual([0.5, 1, 2], least[:3])
+        self.assertTrue(all(0.5 * high == low for high, low in zip(most, least)))
+        self.handshake = 503
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 9:
+                self.core.stopped.set()
+            return self.core.stopped.is_set()
+
+        wake = self.max.Wake(self.core, self.wake.said, chance=lambda: 1.0)
+        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+            wake.run()
+        self.assertEqual([1, 2, 4, 8, 16, 32, 60, 60, 60], waits)
+        self.assertEqual(9, len(self.upgrades))
+        self.assertFalse(self.core.subscribed.is_set())
+
+    def test_a_refused_subscription_leaves_polling_alone(self):
+        self.script = lambda route, body: ((404, {}, {}) if route == "wake/auth"
+                                           else AWakeSocket.reply(self, route, body))
+        self.core.active_poll = self.core.idle_poll = 0.05
+        self.start("poll")
+        self.ended(self.wake.run)
+        self.assertEqual(1, len(self.upgrades))
+        self.assertFalse(self.core.subscribed.is_set())
+        self.assertTrue(any("polling only" in s.get("text", "") for s in self.said if s.get("say") == "note"))
+        polled = self.polls()
+        self.until(lambda: self.polls() >= polled + 3)
+        self.assertFalse(self.core.stopped.is_set())
+
+    def test_a_revoked_binding_ends_the_socket_and_polling_exits_78(self):
+        self.script = lambda route, body: (401, {}, {})
+        self.ended(self.wake.run)
+        self.assertEqual(1, len(self.upgrades))
+        self.start("poll")
+        self.until(self.core.stopped.is_set)
+        self.assertEqual(78, self.core.code)
+
+    def test_a_pusher_ping_is_answered_with_a_pong(self):
+        self.subscribed()
+        self.peers[-1].send({"event": "pusher:ping", "data": {}})
+        self.until(lambda: {"event": "pusher:pong", "data": {}} in self.client_said)
+
+    def test_a_silent_socket_is_pinged_and_a_pong_keeps_it(self):
+        self.wake.silence = 0.3
+        self.subscribed()
+        self.until(lambda: any(s.get("event") == "pusher:ping" for s in self.client_said))
+        time.sleep(0.8)
+        self.assertTrue(self.core.subscribed.is_set())
+        self.assertEqual(1, len(self.upgrades))
+
+    def test_a_ping_left_unanswered_replaces_the_socket(self):
+        self.wake.silence = 0.3
+        self.pongs = False
+        self.subscribed()
+        self.until(lambda: len(self.upgrades) >= 2)
+        self.until(self.core.subscribed.is_set)
+        self.assertFalse(self.core.stopped.is_set())
+
+    def test_a_drop_as_the_backstop_is_chosen_still_returns_to_the_idle_pace(self):
+        # Review F1: the socket drops after a poll has read the inbox and before its wait begins.
+        self.core.idle_poll, self.core.backstop_poll = 0.2, 30
+        chosen = self.core.quiet
+        dropped = []
+
+        def quiet():
+            wait = chosen()
+            if wait == 30 and not dropped:
+                dropped.append(time.monotonic())
+                # Exactly what the socket's thread does the moment it drops.
+                self.core.subscribed.clear()
+                self.core.ring()
+            return wait
+
+        self.core.quiet = quiet
+        self.core.subscribed.set()
+        self.start("poll")
+        self.until(lambda: dropped)
+        polled = self.polls()
+        self.until(lambda: self.polls() >= polled + 2)
+        self.assertLess(time.monotonic() - dropped[0], 2.0, "the poll loop rested out the backstop")
+
+    def test_a_socket_that_subscribed_starts_its_backoff_over_when_it_drops(self):
+        # Review F2: each socket here subscribes and then drops; none of them is a failure to back off from.
+        self.drop_after_subscribe = True
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 4:
+                self.core.stopped.set()
+            return self.core.stopped.is_set()
+
+        wake = self.max.Wake(self.core, self.wake.said, chance=lambda: 1.0)
+        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+            self.ended(wake.run)
+        self.assertEqual([1, 1, 1, 1], waits)
+        self.assertEqual(4, len(self.upgrades))
+
+    def test_retry_after_and_a_paused_binding_are_waited_out_whatever_rings(self):
+        answers = [(503, {}, {"Retry-After": "7"}), (403, {"binding": "inactive"}, {})]
+        self.script = (lambda route, body: answers.pop(0) if route == "inbox" and answers
+                       else AWakeSocket.reply(self, route, body))
+        self.core.idle_poll = 5
+        self.core.subscribed.set()
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            self.core.ring()
+            if len(waits) == 2:
+                self.core.stopped.set()
+            return self.core.stopped.is_set()
+
+        self.core.ring()
+        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+            self.ended(self.core.poll)
+        self.assertEqual([7.0, 5], waits)
+
+    def test_a_subscribed_socket_relaxes_the_idle_poll_to_the_backstop(self):
+        self.core.idle_poll, self.core.backstop_poll = 0.05, 0.6
+        self.core.subscribed.set()
+        stamps = []
+
+        def reply(route, body):
+            if route == "inbox":
+                stamps.append(time.monotonic())
+            return AWakeSocket.reply(self, route, body)
+
+        self.script = reply
+        self.start("poll")
+        self.until(lambda: len(stamps) >= 3)
+        backstop = [b - a for a, b in zip(stamps, stamps[1:])]
+        self.assertTrue(all(gap >= 0.55 for gap in backstop), backstop)
+        self.core.subscribed.clear()
+        self.core.ring()
+        down = len(stamps)
+        self.until(lambda: len(stamps) >= down + 4)
+        idle = [b - a for a, b in zip(stamps[down:], stamps[down + 1:])]
+        self.assertTrue(all(gap < 0.4 for gap in idle), idle)
+
+    def test_the_adapter_process_opens_the_wake_that_check_describes(self):
+        executable = self.home / "data" / "adapters" / "max"
+        executable.parent.mkdir(parents=True)
+        shutil.copy2(support.CHECKOUT / "src" / "channels" / "max", executable)
+        channel = self.home / "data" / "agents" / "synthetic" / "channels" / "max"
+
+        def reply(route, body):
+            status, answer, headers = AWakeSocket.reply(self, route, body)
+            return (status, dict(answer, wake=self.said_wake), headers) if route == "check" else (status, answer, headers)
+
+        self.script = reply
+        env = dict(os.environ, RUNDESK_HOME=str(self.home), RUNDESK_CHANNEL_HOME=str(channel),
+                   RUNDESK_SETTINGS=json.dumps({"endpoint": self.endpoint}), MAX_CHANNEL_SECRET="synthetic-secret")
+        process = subprocess.Popen([sys.executable, "-B", str(executable), "serve"], env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            # The poll loop starts before the socket, so this first wake lands in a rest that began
+            # unsubscribed; Max's acknowledgement goes ahead of it on the same socket.
+            self.until(lambda: any(s.get("event") == "pusher:subscribe" for s in self.client_said))
+            self.answered_within(1.0)
+            # Then a wake right behind that read, where plain two-second polling would wait it out.
+            self.answered_within(1.0)
+            process.stdin.write(b'{"do":"stop"}\n')
+            process.stdin.flush()
+            out, err = process.communicate(timeout=5)
+            self.assertEqual(0, process.returncode, (out, err))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def test_only_a_described_wake_is_used(self):
+        endpoint = self.endpoint
+        self.assertIsNone(self.max.a_wake(None, endpoint))
+        self.assertIsNone(self.max.a_wake([], endpoint))
+        for broken in ({"path": "app/k"}, {"channel": "chat-binding.1"},
+                       {"auth": "/channel/another-tenant/wake/auth"}, {"event": ""},
+                       {"path": "/channel/wake/app/k?x=1"}):
+            self.assertIsNone(self.max.a_wake(dict(self.said_wake, **broken), endpoint), broken)
+        self.assertEqual("wake/auth", self.max.a_wake(self.said_wake, endpoint)["auth"])
+
+    def test_a_socket_that_subscribes_during_a_rest_cuts_it_short(self):
+        # Review R2-1: the loop begins its rest before any socket subscribed, as serve starts it.
+        # Max holds the acknowledgement until the poll thread is inside that rest's wait, whichever
+        # event it waits on, so the subscription always lands in a rest that began unsubscribed.
+        poller = threading.Thread(target=self.core.poll)
+        resting = threading.Event()
+        unsubscribed = []
+        for event in (self.core.stopped, self.core.bell):
+            def wait(timeout=None, waits=event.wait):
+                if threading.current_thread() is poller and not resting.is_set():
+                    unsubscribed.append(not self.core.subscribed.is_set())
+                    resting.set()
+                return waits(timeout)
+
+            patched = mock.patch.object(event, "wait", side_effect=wait)
+            patched.start()
+            self.addCleanup(patched.stop)
+        self.acknowledge = resting
+        self.threads.append(poller)
+        poller.start()
+        self.threads.append(threading.Thread(target=self.wake.run))
+        self.threads[-1].start()
+        self.until(self.core.subscribed.is_set)
+        self.assertEqual([True], unsubscribed)
+        subscribed = time.monotonic()
+        # Subscribing rings once, so the 30 s rest that began unsubscribed ends now.
+        self.until(lambda: self.polls() >= 2)
+        self.assertLess(time.monotonic() - subscribed, 1.0, "the unsubscribed rest ran to its end")
+        time.sleep(0.3)
+        self.answered_within(1.0)
+
+    def test_a_withheld_subscription_acknowledgement_keeps_the_idle_pace(self):
+        shipped = self.max.Core(self.client, self.journal, 0, self.said.append)
+        self.assertEqual((2, 15), (shipped.idle_poll, shipped.backstop_poll))
+        self.subscribes = False
+        self.core.idle_poll, self.core.backstop_poll = 0.2, 30
+        stamps = []
+
+        def reply(route, body):
+            if route == "inbox":
+                stamps.append(time.monotonic())
+            return AWakeSocket.reply(self, route, body)
+
+        self.script = reply
+        self.threads.append(threading.Thread(target=self.wake.run))
+        self.threads[-1].start()
+        self.until(lambda: any(s.get("event") == "pusher:subscribe" for s in self.client_said))
+        self.start("poll")
+        self.until(lambda: len(stamps) >= 5)
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        self.assertTrue(all(gap < 1.0 for gap in gaps), gaps)
+        self.assertFalse(self.core.subscribed.is_set())
+
+    def test_without_a_wake_the_poll_wait_is_unchanged(self):
+        # An adapter Max offers no wake to rests exactly as Part 1 does, on the stop event alone.
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            self.core.stopped.set()
+
+        self.core.idle_poll, self.core.backstop_poll = 2, 15
+        with self.rests(wait):
+            self.ended(self.core.poll)
+        self.assertEqual([2], waits)
 
 
 if __name__ == "__main__":
