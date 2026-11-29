@@ -806,13 +806,11 @@ class Core:
     def rest(self, delay: float, quiet: bool = False) -> None:
         """Wait out one poll delay, or the quiet one when `quiet`; a ring ends it early.
 
-        The quiet wait is chosen here, as the wait starts, so a socket that drops between a poll and
-        its wait can never leave the loop resting out the backstop. Without a subscribed wake socket
-        this is the stop event's own wait, exactly as before wakes.
+        Every ordinary rest listens for the bell, subscribed or not, so a socket that subscribes
+        while the loop rests can still cut that rest short. The quiet wait is chosen here, as the
+        wait starts, so a socket that drops between a poll and its wait can never leave the loop
+        resting out the backstop.
         """
-        if not self.subscribed.is_set():
-            self.stopped.wait(self.idle_poll if quiet else delay)
-            return
         until = time.monotonic() + (self.quiet() if quiet else delay)
         while not self.stopped.is_set():
             left = until - time.monotonic()

@@ -231,6 +231,12 @@ class Scripted(support.Isolated):
             self.threads.append(thread)
             thread.start()
 
+    def rests(self, wait):
+        """Hand `wait` each ordinary rest of the poll loop, as the delay that rest would wait out."""
+        core = self.core
+        return mock.patch.object(core, "rest", side_effect=lambda delay, quiet=False:
+                                 wait(core.quiet() if quiet else delay))
+
     def until(self, condition):
         deadline = time.monotonic() + 5
         while not condition() and time.monotonic() < deadline:
@@ -284,7 +290,7 @@ class ScriptedCore(Scripted):
 
         self.script = reply
         self.core.active_poll, self.core.idle_poll = shipped.active_poll, shipped.idle_poll
-        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+        with self.rests(wait):
             self.core.poll()
         self.assertEqual([3, 2], waits)
 
@@ -298,7 +304,7 @@ class ScriptedCore(Scripted):
                 self.core.stopped.set()
 
         self.core.active_poll, self.core.idle_poll = 3, 2
-        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+        with self.rests(wait):
             self.core.poll()
         self.assertEqual([3, 3, 3], waits)
         self.assertEqual({"g:1"}, self.core.open_work)
@@ -326,7 +332,7 @@ class ScriptedCore(Scripted):
             return False
 
         self.core.active_poll, self.core.idle_poll = 3, 2
-        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+        with self.rests(wait):
             self.core.poll()
         open_waits = waits[:ended_at[0]]
         self.assertEqual({3}, set(open_waits))
@@ -1324,6 +1330,13 @@ class AWakeSocket(Scripted):
         time.sleep(0.3)
         return self.polls()
 
+    def answered_within(self, most):
+        """Ring once and require the inbox read it asks for within `most` seconds."""
+        before, rang = self.polls(), time.monotonic()
+        self.ring()
+        self.until(lambda: self.polls() > before)
+        self.assertLess(time.monotonic() - rang, most, "a wake waited for the poll timer")
+
     def test_a_wake_polls_the_inbox_at_once(self):
         before = self.subscribed()
         self.assertEqual(before, self.polls())
@@ -1557,11 +1570,12 @@ class AWakeSocket(Scripted):
         process = subprocess.Popen([sys.executable, "-B", str(executable), "serve"], env=env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
+            # The poll loop starts before the socket, so this first wake lands in a rest that began
+            # unsubscribed; Max's acknowledgement goes ahead of it on the same socket.
             self.until(lambda: any(s.get("event") == "pusher:subscribe" for s in self.client_said))
-            time.sleep(0.5)
-            before = self.polls()
-            self.ring()
-            self.until(lambda: self.polls() >= before + 1)
+            self.answered_within(1.0)
+            # Then a wake right behind that read, where plain two-second polling would wait it out.
+            self.answered_within(1.0)
             process.stdin.write(b'{"do":"stop"}\n')
             process.stdin.flush()
             out, err = process.communicate(timeout=5)
@@ -1581,6 +1595,43 @@ class AWakeSocket(Scripted):
             self.assertIsNone(self.max.a_wake(dict(self.said_wake, **broken), endpoint), broken)
         self.assertEqual("wake/auth", self.max.a_wake(self.said_wake, endpoint)["auth"])
 
+    def test_a_socket_that_subscribes_during_a_rest_cuts_it_short(self):
+        # Review R2-1: the loop began its rest before any socket subscribed, as serve starts it.
+        self.start("poll")
+        self.until(lambda: self.polls() >= 1)
+        self.assertFalse(self.core.subscribed.is_set())
+        self.threads.append(threading.Thread(target=self.wake.run))
+        self.threads[-1].start()
+        self.until(self.core.subscribed.is_set)
+        subscribed = time.monotonic()
+        # Subscribing rings once, so the 30 s rest that began unsubscribed ends now.
+        self.until(lambda: self.polls() >= 2)
+        self.assertLess(time.monotonic() - subscribed, 1.0, "the unsubscribed rest ran to its end")
+        time.sleep(0.3)
+        self.answered_within(1.0)
+
+    def test_a_withheld_subscription_acknowledgement_keeps_the_idle_pace(self):
+        shipped = self.max.Core(self.client, self.journal, 0, self.said.append)
+        self.assertEqual((2, 15), (shipped.idle_poll, shipped.backstop_poll))
+        self.subscribes = False
+        self.core.idle_poll, self.core.backstop_poll = 0.2, 30
+        stamps = []
+
+        def reply(route, body):
+            if route == "inbox":
+                stamps.append(time.monotonic())
+            return AWakeSocket.reply(self, route, body)
+
+        self.script = reply
+        self.threads.append(threading.Thread(target=self.wake.run))
+        self.threads[-1].start()
+        self.until(lambda: any(s.get("event") == "pusher:subscribe" for s in self.client_said))
+        self.start("poll")
+        self.until(lambda: len(stamps) >= 5)
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        self.assertTrue(all(gap < 1.0 for gap in gaps), gaps)
+        self.assertFalse(self.core.subscribed.is_set())
+
     def test_without_a_wake_the_poll_wait_is_unchanged(self):
         # An adapter Max offers no wake to rests exactly as Part 1 does, on the stop event alone.
         waits = []
@@ -1590,7 +1641,7 @@ class AWakeSocket(Scripted):
             self.core.stopped.set()
 
         self.core.idle_poll, self.core.backstop_poll = 2, 15
-        with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
+        with self.rests(wait):
             self.ended(self.core.poll)
         self.assertEqual([2], waits)
 

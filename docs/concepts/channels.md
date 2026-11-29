@@ -141,7 +141,9 @@ When `check` describes a `wake`, the adapter also holds one Pusher-protocol webs
 channel with a signature from `POST wake/auth`, using the same bearer secret. A `wake` event is a
 doorbell: it only makes the adapter read the inbox now. Nothing a wake carries is read, so the
 inbox stays the only source of messages, and a missed or repeated wake costs time, never
-correctness. Wakes coalesce: one poll is in flight at most, with one more queued. While the socket
+correctness. Wakes coalesce: one poll is in flight at most, with one more queued. Every ordinary
+wait between polls ends at a wake, including one that began before the socket subscribed, and a
+new subscription reads the inbox once for anything sent while it was down. While the socket
 is subscribed, the idle poll relaxes to a fifteen-second backstop. A drop puts the two-second pace
 back at once. Reconnects wait from one second, doubling with jitter, never more than a minute. An
 unanswered ping replaces the socket. A `401` or `404` from `wake/auth` ends the socket for good and
