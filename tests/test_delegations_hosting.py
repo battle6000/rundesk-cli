@@ -33,8 +33,9 @@ class WhatADelegatedTurnIsTold(support.Isolated):
                                   variables=turns._about(request, "a-stand-in"))
 
     def test_the_agent_that_asked_is_named(self):
-        self.assertIn("ava, an agent on your team, handed you this task",
-                      self.built(caller_agent="ava").text)
+        built = self.built(caller_agent="ava").text
+        self.assertNotIn("{caller_agent}", built)
+        self.assertIn("ava", built)
 
     def test_no_placeholder_survives_into_what_the_brain_reads(self):
         self.assertNotIn("{caller_agent}", self.built(caller_agent="ava").text)
@@ -502,6 +503,10 @@ class Showing:
 
     def __init__(self):
         self.said = []
+        #: Which brain each line named, kept beside `said` rather than folded into it: what is
+        #: shown and who is doing it are two questions, and a case asking one should not have to
+        #: spell the other.
+        self.brains = []
 
     def answer_this(self, *args, **more):
         raise AssertionError("this case is about what is shown, not about starting turns")
@@ -509,8 +514,10 @@ class Showing:
     def review_this(self, *args, **more):
         raise AssertionError("this case is about what is shown, not about delivering answers")
 
-    def showed(self, agent, conversation, state, to_agent, delegation_id, seconds=None):
+    def showed(self, agent, conversation, state, to_agent, delegation_id, seconds=None,
+               provider_name=None, provider_alias=None):
         self.said.append((state, to_agent, delegation_id, seconds))
+        self.brains.append((state, provider_name, provider_alias))
         return True
 
 
@@ -540,10 +547,15 @@ class ARoomWatchingWorkHandedOver:
             self.turn = conn.execute(
                 "SELECT id FROM turns ORDER BY id DESC LIMIT 1").fetchone()[0]
 
-    def handed(self, delegation_id="del-7-aabbcc", minutes_ago=0, to_agent="dev"):
-        """One delegation this agent made, handed over that many minutes before now."""
+    def handed(self, delegation_id="del-7-aabbcc", minutes_ago=0, to_agent="dev", **selection):
+        """One delegation this agent made, handed over that many minutes before now.
+
+        `selection` is `kept.made`'s provider/model columns, passed straight through so a case about
+        which brain has the work spells only that and every other case is left as it was.
+        """
         when = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
-        kept.made("ava", delegation_id, to_agent, self.conversation, self.turn, now=when)
+        kept.made("ava", delegation_id, to_agent, self.conversation, self.turn, now=when,
+                  **selection)
         return delegation_id
 
     def moment(self, minutes_ago):
@@ -690,9 +702,9 @@ class WhatARoomIsToldWhenSomebodyReachesIntoTheWork(ARoomWatchingWorkHandedOver,
     #: second** and this whole case is about telling one movement of a row from the next. Left to
     #: the clock, a hand-over and the steer after it land in the same second, the row reads as one
     #: nobody has touched, and every case below passes or fails on how fast the machine is.
-    def handed(self, delegation_id="del-7-aabbcc", minutes_ago=5, to_agent="dev"):
+    def handed(self, delegation_id="del-7-aabbcc", minutes_ago=5, to_agent="dev", **selection):
         """Handed over a few minutes back by default, so anything done to it comes after it."""
-        return super().handed(delegation_id, minutes_ago, to_agent)
+        return super().handed(delegation_id, minutes_ago, to_agent, **selection)
 
     def aged(self, minutes, delegation_id="del-7-aabbcc"):
         """Move when this phase of the work began, so a check-in window can be crossed in a test.
@@ -1000,6 +1012,80 @@ class WhatARoomIsToldAfterWorkIsCarriedOn(ARoomWatchingWorkHandedOver, support.I
                 real(at, days_ago) if when is None else real(when, days_ago)))
 
 
+class WhichBrainARoomIsToldHasTheWork(ARoomWatchingWorkHandedOver, support.Isolated):
+    """R-DEL-16 with R-DEL-29's distinction kept: the room is told which provider has the work.
+
+    **The gap this closes.** A room watching work go to `dev` could not tell a delegation running on
+    the target's own brain from one an override sent to another, which is exactly the thing somebody
+    scrolling a channel is trying to see — and the answer was already written down on the row the
+    sweep reads, one column away from what it was announcing.
+
+    Everything here is about *which* provider is named, never about how a surface draws it:
+    `test_channels_discord` owns that half, and `test_providers_answering` owns the two ends
+    meeting.
+    """
+
+    def brains(self):
+        """What each line this sweep produced said about the brain doing the work."""
+        self.swept()
+        return self.showing.brains
+
+    def test_work_that_has_just_gone_out_names_the_brain_doing_it(self):
+        self.handed(provider_name="codex", model_name="a-model")
+        self.assertEqual([(hosting.HANDED_OVER, "codex", None)], self.brains())
+
+    def test_an_account_alias_is_named_beside_its_provider_when_one_is_known(self):
+        self.handed(provider_name="claude", provider_alias="work")
+        self.assertEqual([(hosting.HANDED_OVER, "claude", "work")], self.brains())
+
+    def test_a_row_that_names_no_provider_is_shown_without_one(self):
+        """Absent is absent. A delegation admitted before providers travelled with one has no
+        answer here, and a room told a guess would be told something nobody wrote down."""
+        self.handed()
+        self.assertEqual([(hosting.HANDED_OVER, None, None)], self.brains())
+
+    def test_the_effective_provider_is_named_and_never_the_requested_spelling(self):
+        """R-DEL-29 both ways. What somebody typed may be a relative path and may be half an
+        override; what is running is what admission resolved, and a room told the request would be
+        told about an ask rather than about the work."""
+        self.handed(requested_provider_name="./adapters/codex",
+                    requested_provider_alias="spare",
+                    provider_name="/opt/adapters/codex", provider_alias="work")
+        self.assertEqual([(hosting.HANDED_OVER, "/opt/adapters/codex", "work")], self.brains())
+
+    def test_a_request_nothing_was_admitted_under_names_no_brain_at_all(self):
+        """The half that would be worst to get wrong: a requested provider on a row whose effective
+        columns are empty must not be promoted into the room as though it had been honoured."""
+        self.handed(requested_provider_name="codex", requested_model_name="a-model")
+        self.assertEqual([(hosting.HANDED_OVER, None, None)], self.brains())
+
+    def test_every_word_a_room_is_told_carries_which_brain_has_the_work(self):
+        """All seven, because a person reading a check-in or a stop needs the same fact as one
+        reading the hand-over — and a state that quietly dropped it would drop it on the lines
+        somebody stares at longest."""
+        brain = {"provider_name": "codex", "provider_alias": "work"}
+        self.handed("del-7-handed", **brain)
+        self.handed("del-7-waiting", minutes_ago=21, **brain)
+        self.handed("del-7-guided", minutes_ago=5, **brain)
+        self.assertTrue(kept.guided("ava", "del-7-guided"))
+        self.handed("del-7-stopping", minutes_ago=5, **brain)
+        self.assertTrue(kept.stop_asked("ava", "del-7-stopping"))
+        self.handed("del-7-stopped", minutes_ago=5, **brain)
+        self.assertTrue(kept.stopped("ava", "del-7-stopped"))
+        self.handed("del-7-answered", minutes_ago=5, **brain)
+        self.assertTrue(kept.answered("ava", "del-7-answered"))
+        self.handed("del-7-carried", minutes_ago=5, **brain)
+        self.assertTrue(kept.answered("ava", "del-7-carried", now=self.moment(3)))
+        self.swept()
+        self.assertTrue(kept.reopened("ava", "del-7-carried", now=self.moment(1)))
+        self.swept()
+
+        said = {state: (provider, alias) for state, provider, alias in self.showing.brains}
+        self.assertEqual(set(hosting.SHOWN), set(said),
+                         "a delegation state was shown without naming which brain had the work")
+        self.assertEqual({("codex", "work")}, set(said.values()))
+
+
 class WhatMovesADelegationsLatestMoment(support.Isolated):
     """`kept.guided`: the one column every verb that reaches into a delegation moves, and what the
     sweep and the retention window both read."""
@@ -1052,6 +1138,189 @@ class WhatMovesADelegationsLatestMoment(support.Isolated):
              "working_since", "requested_provider_name", "requested_model_name",
              "requested_provider_alias", "provider_name", "provider_alias", "model_name"},
             set(row.keys()))
+
+
+class WhichRecordedAnswersAreOfferedForReviewAgain(support.Isolated):
+    """An answer can be the asking agent's and still unread — a turn it could not be given to was
+    already running. The row is what decides whether it is offered again, never the message."""
+
+    class Offering:
+        """The seam, with what it was asked to review written down.
+
+        `recorded_reviews` answers whatever the store's own query would have: this case is about
+        what the sweep does with an id, not about how one is found.
+        """
+
+        def __init__(self, owed, goes_wrong=False):
+            self.owed = owed
+            self.goes_wrong = goes_wrong
+            self.reviewed = []
+            self.asked_for = []
+
+        def answer_this(self, *args, **more):
+            raise AssertionError("nothing here was handed to this agent")
+
+        def recorded_reviews(self, _agent, _most, looking_at):
+            self.asked_for.append(looking_at)
+            return self.owed
+
+        def review_this(self, agent, conversation, answer, from_agent, delegation_id, answer_id):
+            self.reviewed.append((agent, conversation, str(answer), from_agent, delegation_id))
+            if self.goes_wrong:
+                raise records.Unreadable(f"{delegation_id} could not be offered")
+            return True
+
+        def showed(self, *args, **more):
+            return False
+
+    def setUp(self):
+        super().setUp()
+        paths.agents().mkdir(parents=True, exist_ok=True)
+        directory.made("ava", "a-stand-in")
+        directory.made("bob", "a-stand-in")
+        self.delegation = "del-8-bbccdd"
+        self.conversation = arriving.asked_at_a_terminal("ava", "hand it to bob").conversation
+        self.turn = provider_kept.add_turn("ava", {
+            "conversation_id": self.conversation,
+            "provider_name": "a-stand-in",
+            "access_mode": "work",
+        })
+        provider_kept.finish_turn("ava", self.turn, provider_kept.DONE)
+        self.landed = arriving.recorded_for_a_delegation(
+            "bob", "ava", self.turn, "audit it", delegation_id=self.delegation)
+        kept.made("ava", self.delegation, "bob", self.conversation, self.turn)
+        turn = provider_kept.add_turn("bob", {
+            "conversation_id": self.landed.conversation,
+            "provider_name": "a-stand-in",
+            "access_mode": "work",
+        })
+        arriving.handled_by_turn("bob", self.landed.conversation, (self.landed.message,), turn)
+        arriving.said_by_agent(
+            "bob", kept.FROM_AGENT, kept.source_id_for("ava", self.turn, self.delegation),
+            "the report", turn=turn)
+        provider_kept.finish_turn("bob", turn, provider_kept.DONE)
+        self.offering = self.Offering((self.delegation,))
+
+    def swept(self):
+        hosting._reviewed_what_was_recorded("ava", directory.logs("ava"), self.offering)
+        return self.offering.reviewed
+
+    def test_an_answered_delegation_nobody_read_is_offered_again(self):
+        kept.answered("ava", self.delegation)
+
+        self.assertEqual(
+            [("ava", self.conversation, "the report", "bob", self.delegation)], self.swept())
+
+    def test_stopped_work_is_never_offered_a_review(self):
+        """R-DEL-18. A stop that landed in the moment between recording an answer and settling it
+        leaves the message where it is; what it must not do is wake the agent for a review."""
+        kept.stopped("ava", self.delegation)
+
+        self.assertEqual([], self.swept())
+
+    def test_work_carried_on_is_not_reviewed_with_the_answer_it_already_had(self):
+        kept.answered("ava", self.delegation)
+        kept.reopened("ava", self.delegation)
+
+        self.assertEqual([], self.swept())
+
+    def test_a_delegation_that_is_no_longer_there_is_passed_over(self):
+        kept.answered("ava", self.delegation)
+        self.offering.owed = (self.delegation, "del-nothing-knows")
+
+        self.assertEqual(1, len(self.swept()))
+
+    def more_owed_than_one_pass_may_try(self, goes_wrong=False):
+        """Five answered delegations, every one of them owed a review."""
+        named = [self.delegation]
+        for number in range(4):
+            named.append(f"del-8-{number}bbccdd")
+            kept.made("ava", named[-1], "bob", self.conversation, self.turn)
+            landed = arriving.recorded_for_a_delegation(
+                "bob", "ava", self.turn, "audit it", delegation_id=named[-1])
+            turn = provider_kept.add_turn("bob", {
+                "conversation_id": landed.conversation,
+                "provider_name": "a-stand-in",
+                "access_mode": "work",
+            })
+            arriving.handled_by_turn("bob", landed.conversation, (landed.message,), turn)
+            arriving.said_by_agent(
+                "bob", kept.FROM_AGENT, kept.source_id_for("ava", self.turn, named[-1]),
+                "the report", turn=turn)
+            provider_kept.finish_turn("bob", turn, provider_kept.DONE)
+        for one in named:
+            kept.answered("ava", one)
+        self.offering = self.Offering(tuple(named), goes_wrong=goes_wrong)
+        return named
+
+    def test_a_pass_tries_no_more_answers_than_it_may(self):
+        self.more_owed_than_one_pass_may_try()
+
+        self.assertEqual(hosting.REVIEWED_AT_MOST, len(self.swept()))
+
+    def test_an_offer_that_goes_wrong_spends_the_attempt_it_made(self):
+        """Otherwise a pass in front of work that always fails reads, starts and logs without end —
+        the log line is the part somebody finds, a beat later, repeated for every row in the store.
+        """
+        self.more_owed_than_one_pass_may_try(goes_wrong=True)
+
+        self.assertEqual(hosting.REVIEWED_AT_MOST, len(self.swept()))
+        self.assertEqual(hosting.REVIEWED_AT_MOST, sum(
+            "could not be reviewed" in line
+            for path in sorted(directory.logs("ava").glob("*"))
+            for line in path.read_text(encoding="utf-8").splitlines()))
+
+    def test_a_pass_asks_for_no_more_rows_than_it_will_look_at(self):
+        kept.answered("ava", self.delegation)
+
+        self.swept()
+
+        self.assertEqual([hosting.INSPECTED_AT_MOST], self.offering.asked_for)
+
+    def test_the_beat_asks_for_them(self):
+        """The wiring, because a sweep nothing calls is a sweep that never runs."""
+        kept.answered("ava", self.delegation)
+        carrying = hosting.settled("ava", directory.logs("ava"))
+
+        hosting.looked("ava", directory.logs("ava"), carrying, self.offering)
+
+        self.assertEqual([self.delegation], [one[4] for one in self.offering.reviewed])
+
+
+class WhichModelActuallyRanATargetsTurn(unittest.TestCase):
+    """**One rule, written in two layers, and this is what keeps them saying the same thing.**
+
+    `delegations` may not import `providers` — `tests/test_layers.py` holds that distance — so the
+    rule for reading a turn's model lives in both. Every shape of row is put to both here, because
+    two copies of a rule with nothing comparing them is one copy and one thing that used to be true.
+    """
+
+    SHAPES = (
+        {"model_provenance_kept": 1, "admitted_model_name": "asked", "reported_model_name": "ran",
+         "model_name": "ran"},
+        {"model_provenance_kept": 1, "admitted_model_name": "asked", "reported_model_name": None,
+         "model_name": "asked"},
+        {"model_provenance_kept": 1, "admitted_model_name": None, "reported_model_name": None,
+         "model_name": None},
+        {"model_provenance_kept": 0, "admitted_model_name": None, "reported_model_name": None,
+         "model_name": "either-of-them"},
+        {"model_name": "an agent whose carry never reached these columns"},
+    )
+
+    def test_both_layers_answer_alike_on_every_shape_of_row(self):
+        for row in self.SHAPES:
+            with self.subTest(row=row):
+                self.assertEqual(provider_kept.model_that_answered(row),
+                                 hosting.model_that_answered(row))
+
+    def test_a_model_only_asked_for_is_never_the_model_that_answered(self):
+        asked_only = {"model_provenance_kept": 1, "admitted_model_name": "asked",
+                      "reported_model_name": None, "model_name": "asked"}
+        self.assertIsNone(hosting.model_that_answered(asked_only))
+
+    def test_the_one_column_an_older_row_has_is_still_the_best_there_is(self):
+        older = {"model_provenance_kept": 0, "model_name": "either-of-them"}
+        self.assertEqual("either-of-them", hosting.model_that_answered(older))
 
 
 if __name__ == "__main__":

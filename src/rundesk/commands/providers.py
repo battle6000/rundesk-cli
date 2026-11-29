@@ -39,6 +39,7 @@ from rundesk.providers import (
     team,
     turns,
 )
+from rundesk.skills import grants
 from rundesk.utils import locking
 from rundesk.utils.terminal import as_table
 
@@ -114,7 +115,7 @@ def register(sub: Subcommands) -> None:
                       help="re-compose what a past turn was sent, and say whether it still matches")
 
     taking = what.add_parser("run", help="take one scheduled turn here — what a firing starts")
-    taking.add_argument("agent", metavar="<agent>")
+    taking.add_argument("agent", metavar="<agent>", help="whose scheduled turn to take")
     taking.add_argument("--schedule", metavar="<schedule>", required=True,
                         help="which schedule this turn is for")
 
@@ -317,7 +318,7 @@ def _instructions(agent: str, situation: str, only_layers: bool,
             return _failed("a turn belongs to an agent, so say which one",
                            "rundesk providers instructions <agent> --turn <turn>")
         return _what_a_turn_was_sent(agent, turn, only_layers)
-    may_hand_off = bool(agent and situation in (BY_A_PERSON, "schedule"))
+    may_hand_off = bool(agent and situation == BY_A_PERSON)
     return _shown(instructions.build(
         situation=SITUATIONS[situation], variables=_about(agent),
         team=team.for_agent(agent) if may_hand_off else ""), only_layers)
@@ -380,7 +381,8 @@ def _as_that_turn_saw_it(agent: str, row: Dict[str, Any]) -> Dict[str, object]:
                  # matching id, which answered nothing at all once that schedule had been taken
                  # away — so a turn re-read after a tidy-up claimed nobody had scheduled it. The
                  # turn writes the name down at admission; what that turn saw is on the turn.
-                 "schedule_name": row["schedule_name"] or ""})
+                 "schedule_name": row["schedule_name"] or "",
+                 "skill_names": _skill_names_that_turn_saw(agent, int(row["id"]))})
     return said
 
 
@@ -394,6 +396,20 @@ def _team_that_turn_saw(agent: str, turn: int) -> str:
         except (TypeError, ValueError):
             return ""
     return ""
+
+
+def _skill_names_that_turn_saw(agent: str, turn: int) -> str:
+    """The active skill names recorded with `turn`, or today's names for an older turn."""
+    for record in kept.list_turn_records(agent, turn):
+        if record["record_type"] != turns.INSTRUCTIONS:
+            continue
+        try:
+            event = json.loads(record["event_data"])
+            if "skill_names" in event:
+                return str(event["skill_names"])
+        except (TypeError, ValueError):
+            break
+    return _skill_names(agent)
 
 
 def _shown(built: instructions.Prompt, only_layers: bool) -> int:
@@ -440,6 +456,7 @@ def _about(agent: str) -> Dict[str, object]:
     return {
         "agent_name": agent,
         "agent_home": str(directory.home(agent)),
+        "install_root": str(paths.home()),
         "provider_name": said.get("provider_name") or "",
         "access_mode": protocol.ACCESS_WORK,
         "schedule_name": "<the schedule>",
@@ -447,7 +464,16 @@ def _about(agent: str) -> Dict[str, object]:
         "caller_agent": "<caller agent>",
         "source_kind": "<source>",
         "audience_id": "<audience>",
+        "skill_names": _skill_names(agent),
     }
+
+
+def _skill_names(agent: str) -> str:
+    """The active granted skill names, in stable order."""
+    try:
+        return ", ".join(one.name for one in grants.held(agent)) or "none"
+    except OSError:
+        return "unavailable"
 
 
 def _failed(why: str, *and_so: str) -> int:

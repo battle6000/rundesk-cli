@@ -43,7 +43,9 @@ from rundesk.commands import gateways
 from rundesk.core import paths
 from rundesk.exits import FAILED, OK, USAGE
 from rundesk.gateways import job, standing
-from rundesk.utils import logs, programs
+from rundesk.providers import turns
+from rundesk.schedules import firing
+from rundesk.utils import files, locking, logs, programs
 
 
 def ran(code: Optional[int] = 0, out: str = "", err: str = "",
@@ -174,6 +176,15 @@ class WithAnAgent(support.Isolated):
 
         Waited for rather than slept after: the case may not go on until the kernel has really
         given the lock away and the record beside it names this process.
+
+        **Watched through the record and never by probing the lock**, which is a difference this
+        suite paid for. `standing()` answers by taking a *shared* lock, and a shared lock excludes
+        the exclusive one the child is trying to take — so a wait implemented as `standing()` in a
+        loop was a wait that could refuse the very thing it was waiting for. It did, on Ubuntu under
+        CI load: the child's claim was refused in the microseconds a poll was reading, the child
+        died, and the case spent its whole ceiling waiting for a gateway nothing was going to start.
+        The record is written by `os.rename` after the lock is held, so a record naming this process
+        is proof the claim landed — and reading it takes no lock and refuses nothing.
         """
         at = directory.where(name)
         at.mkdir(parents=True, exist_ok=True)
@@ -187,9 +198,22 @@ class WithAnAgent(support.Isolated):
             start_new_session=True)
         self.addCleanup(self.ended, started)
         self.assertTrue(
-            support.waited_until(lambda: standing.standing(at).pid == started.pid, 10.0),
+            support.waited_until(lambda: self.what_it_recorded(at) == started.pid, 10.0),
             f"the gateway this case started never took {at / standing.LOCK}")
+        # Asked once, and only now that the child is already holding the name: a probe cannot refuse
+        # a claim that has already landed. This is what keeps the kernel — and not the file the
+        # child wrote — as what says a gateway is up.
+        self.assertEqual(standing.ONLINE, standing.standing(at).how,
+                         f"the record named {started.pid} but nothing was holding the name")
         return started.pid
+
+    @staticmethod
+    def what_it_recorded(at: Path) -> Optional[int]:
+        """The pid in an agent's record, read without taking a lock. `None` while there is none."""
+        how, said = files.read_json(at / standing.RECORD)
+        if how != files.READ or not isinstance(said, dict):
+            return None
+        return programs.a_pid(said.get("pid"))
 
     def ended(self, started: "subprocess.Popen") -> None:
         """Take away a process this case started, however the case ended.
@@ -1022,6 +1046,70 @@ class Restarting(WithAnAgent):
         self.assertIn("two different operations", err)
         self.assertEqual([], by.verbs())
 
+    def test_an_active_provider_turn_refuses_before_the_supervisor_is_asked(self):
+        by = support.ASupervisor()
+        with mock.patch.object(turns, "activity", return_value=["42"]):
+            code, out, err = self.rundesk_with(by, "gateways", "restart", "cole")
+        self.assertEqual(FAILED, code)
+        self.assertEqual("", out)
+        self.assertIn("active provider turn (conversation 42)", err)
+        self.assertIn("nothing was restarted", err)
+        self.assertEqual([], by.verbs())
+
+    def test_all_refuses_atomically_when_a_later_agent_has_active_work(self):
+        directory.made("ada", "claude")
+        by = support.ASupervisor()
+        with mock.patch.object(
+                turns, "activity", side_effect=lambda agent: ["7"] if agent == "cole" else []):
+            code, out, err = self.rundesk_with(by, "gateways", "restart", "--all")
+        self.assertEqual(FAILED, code)
+        self.assertEqual("", out)
+        self.assertIn("active provider turn (conversation 7)", err)
+        self.assertIn("nothing was restarted", err)
+        self.assertEqual([], by.verbs())
+
+    def test_an_active_schedule_refuses_before_the_supervisor_is_asked(self):
+        by = support.ASupervisor()
+        with mock.patch.object(turns, "activity", return_value=[]), \
+                mock.patch.object(firing, "activity", return_value=["daily-check"]):
+            code, out, err = self.rundesk_with(by, "gateways", "restart", "cole")
+        self.assertEqual(FAILED, code)
+        self.assertEqual("", out)
+        self.assertIn("active schedule (daily-check)", err)
+        self.assertIn("nothing was restarted", err)
+        self.assertEqual([], by.verbs())
+
+    def test_activity_that_cannot_be_inspected_refuses_closed(self):
+        by = support.ASupervisor()
+        with mock.patch.object(turns, "activity", return_value=None):
+            code, out, err = self.rundesk_with(by, "gateways", "restart", "cole")
+        self.assertEqual(FAILED, code)
+        self.assertEqual("", out)
+        self.assertIn("provider activity could not be inspected", err)
+        self.assertIn("nothing was restarted", err)
+        self.assertEqual([], by.verbs())
+
+    def test_the_admission_barrier_stays_held_through_the_restart_decision(self):
+        held = []
+
+        def restarted(_name, _by, _forcing=False):
+            held.append(locking.is_held(paths.work_admission_lock()))
+            return OK
+
+        with mock.patch.object(turns, "activity", return_value=[]), \
+                mock.patch.object(firing, "activity", return_value=[]), \
+                mock.patch.object(gateways, "_restarted_one", side_effect=restarted):
+            code, _, _ = self.rundesk("gateways", "restart", "cole")
+        self.assertEqual(OK, code)
+        self.assertEqual([True], held)
+
+    def test_force_remains_the_explicit_path_that_bypasses_the_activity_probe(self):
+        with mock.patch.object(turns, "activity", side_effect=AssertionError("activity probed")), \
+                mock.patch.object(gateways, "_restarted_one", return_value=OK) as restarted:
+            code, _, _ = self.rundesk("gateways", "restart", "cole", "--force")
+        self.assertEqual(OK, code)
+        restarted.assert_called_once()
+
     def test_it_stops_and_starts_again(self):
         by = ALaunchdThatReallyStarts(self.at)
         self.addCleanup(by.let_go)
@@ -1317,7 +1405,7 @@ class UninstallTakesTheJobsBack(WithAnAgent):
 
     def test_a_purge_takes_the_agents_with_the_data(self):
         code, out, err = self.rundesk_with(support.ASupervisor(), "uninstall", "--confirm",
-                                           "--purge")
+                                           "--purge", "--root", str(paths.home()))
         self.assertEqual(OK, code, err)
         self.assertIn(self.label, out)
         self.assertFalse((self.home / "data" / "agents" / "cole").exists())
@@ -1361,7 +1449,7 @@ class OnTheParser(WithAnAgent):
 
 
 class TheExitCodes(WithAnAgent):
-    """Every code this group hands back, against `docs/commands.md`'s table of three.
+    """Every code this group hands back, against `docs/api/README.md`'s table of three.
 
     `0` it was done, `1` it was attempted and did not work, `2` **the command line itself was
     wrong**. A person reads the words and a script reads the number, and a script that reads the

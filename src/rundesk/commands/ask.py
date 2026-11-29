@@ -47,7 +47,7 @@ A_SUMMARY_AT_MOST = 100
 def register(sub: Subcommands) -> None:
     """One verb, and the only one that can be steered."""
     asking = sub.add_parser("ask", help="ask an agent something, here, and watch it work")
-    asking.add_argument("agent", metavar="<agent>")
+    asking.add_argument("agent", metavar="<agent>", help="which agent to ask")
     asking.add_argument("prompt", metavar="<prompt>", nargs="+", help="what to ask")
     asking.add_argument("--fresh", action="store_true",
                         help="start a new conversation on the brain rather than carrying one on")
@@ -67,7 +67,15 @@ def register(sub: Subcommands) -> None:
 
 def cmd_ask(args: argparse.Namespace) -> int:
     """A `Namespace` in, an exit code out."""
-    agent = args.agent
+    # **The name somebody typed, resolved to the one this install keeps.** `Beacon` and `beacon` are
+    # one agent — `directory.taken` refuses a second agent differing from an existing one only by
+    # ASCII letter case — and the resolved name is what everything below is decided on: the
+    # conversation the question lands in, the delegation scope a handoff is checked against, and
+    # the guard that says an agent asking itself is taking a turn. Resolving after any of those
+    # would admit an ASCII case variant against a name no policy mentions. A name nothing stands
+    # under comes back exactly as it was typed, so the refusal underneath still names what somebody
+    # asked for.
+    agent = directory.known_as(args.agent)
     trouble = directory.not_an_agent(agent)
     if trouble:
         return _failed(trouble, "see what there is with: rundesk agents")
@@ -188,12 +196,20 @@ def _handed_over(asking: admitting.Asking, to_agent: str, task: str,
             records.NotThere, records.Unreadable, locking.Stuck, OSError) as why:
         return _failed(str(why), "nothing was handed over")
 
-    print(f"handed to {to_agent}  ·  {delegation_id}")
+    print(f"handed to {to_agent} ({_shown_provider(selection.provider_name, selection.provider_alias)})"
+          f"  ·  {delegation_id}")
     print(terminal.dim(
         "  asynchronous — the result reaches this turn if active, otherwise wakes a review turn"))
     print(terminal.dim(f"  guide, end or carry it on:  rundesk asked {asking.agent} "
                        f"say|stop|resume {delegation_id}"))
     return OK
+
+
+def _shown_provider(provider: str, alias: Optional[str]) -> str:
+    """The effective brain, without exposing the directories of a provider named by path."""
+    named = " ".join(str(provider).strip().replace("\\", "/").rsplit("/", 1)[-1].split())
+    account = " ".join(str(alias or "").split())
+    return f"{named} · {account}" if account else named
 
 
 def _said(agent: str, got: turns.Outcome, quiet: bool) -> int:

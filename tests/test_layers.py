@@ -26,12 +26,15 @@ accumulates because it is the file everybody already imports.
 Run directly: `python3 tests/test_layers.py`
 """
 
+import argparse
 import ast
+import hashlib
 import re
 import unittest
 from pathlib import Path
 
 import support
+from rundesk import cli
 
 #: Which package may import which. `utils` is absent from every list on purpose.
 MAY_IMPORT = {
@@ -76,7 +79,7 @@ MAY_IMPORT = {
     # its schedule asked, and `firing` publishes a `Starting` and takes an object of it exactly as
     # `hosting` publishes an `Answering`. Neither may reach here, which is what keeps "when is this
     # due" and "what does a brain cost" two questions with two answers.
-    "providers": ("skills", "channels", "schedules", "agents", "core", "utils"),
+    "providers": ("teams", "skills", "channels", "schedules", "agents", "core", "utils"),
     # And `gateways` reaches `schedules` rather than the other way round, because the gateway is
     # what turns "this is due" into work that has started. It is the only long-lived process this
     # product has, so it is the only thing that can hold a child and reap it.
@@ -98,11 +101,12 @@ MAY_IMPORT = {
     # reach here, so an agent is still something that can be made, carried and removed by code that
     # has never heard of a skill, and presenting a new agent's skills is done in `commands`.
     "skills": ("agents", "core", "utils"),
+    "teams": ("skills", "agents", "core", "utils"),
     # `commands` reaches `capabilities` and is the **only** package that does. That is what makes
     # the restriction below it enforceable: `capabilities` may not import `gateways` or `agents`, so
     # the shim prefix a lineage is recognised by and the agent a process was started for are
     # resolved here, where both are legal, and handed down as arguments.
-    "commands": ("skills", "providers", "channels", "schedules", "delegations", "gateways",
+    "commands": ("teams", "skills", "providers", "channels", "schedules", "delegations", "gateways",
                  "capabilities", "lifecycle", "agents", "core", "utils"),
 }
 
@@ -112,6 +116,83 @@ MAY_IMPORT = {
 UNDERNEATH = ("rundesk", "rundesk.exits")
 
 WHERE = support.CHECKOUT / "src" / "rundesk"
+
+AGENT_GUIDE_HEADINGS = [
+    "# AGENTS",
+    "## Purpose",
+    "## Before you work",
+    "## Repository layout",
+    "## Package and artifact contract",
+    "## Safety and approval gates",
+    "## Delegation",
+    "## Architecture and conventions",
+    "## Documentation duties",
+    "## Build, test, and run",
+    "## Pull requests and releases",
+    "## Definition of done",
+]
+
+PR_TEMPLATE_HEADINGS = [
+    "## Summary",
+    "## Scope and compatibility",
+    "## Critical risk",
+    "## Validation",
+    "## Repository gates",
+    "## Release",
+    "## Manual user path",
+    "## Agent",
+]
+
+PR_TEMPLATE_ANCHORS = [
+    "- [ ] `python3 scripts/suites` passes on a current Python.",
+    "- [ ] `/usr/bin/python3 scripts/suites` passes on the Python 3.9 floor.",
+    "- [ ] `ruff check src tests scripts/suites rundesk`",
+    "- [ ] Required GitHub checks pass for the exact head commit.",
+    "- [ ] The diff contains no credential, private URL, customer data, owner-specific path, debug output, or unrelated artifact.",
+    "- [ ] Commands report only earned outcomes and expose no operation that is not implemented.",
+    "- [ ] Layer direction remains `commands` → `lifecycle` → `core` → `utils`; `utils` remains product-agnostic.",
+    "- [ ] The live `~/.rundesk` install is exactly as it was before validation.",
+    "🤖 by <Agent>",
+]
+
+ISSUE_TEMPLATE_HEADINGS = {
+    "bug-report.md": [
+        "## Problem", "## Reproduction", "## Expected behavior", "## Evidence",
+        "## Acceptance criteria", "## Environment", "## Scope and privacy", "## Agent",
+    ],
+    "change-proposal.md": [
+        "## Problem", "## Proposed solution", "## Evidence",
+        "## Scope and compatibility", "## Acceptance criteria", "## Verification",
+        "## Alternatives considered", "## Agent",
+    ],
+}
+
+ISSUE_TEMPLATE_FRONTMATTER = {
+    "bug-report.md": [
+        "---", "name: Bug report", "about: Report reproducible incorrect behavior",
+        'title: "[Bug] "', 'labels: ""', 'assignees: ""', "---",
+    ],
+    "change-proposal.md": [
+        "---", "name: Change proposal",
+        "about: Propose a skill, integration, command, or repository improvement",
+        'title: "[Proposal] "', 'labels: ""', 'assignees: ""', "---",
+    ],
+}
+
+ISSUE_TEMPLATE_DIGESTS = {
+    "bug-report.md": "6e8eadbdaf3198c29ed33edf6b3abaf7374cfca5adb05d46c85daedeb1281276",
+    "change-proposal.md": "82c13fe89d21778e23de6c9a7ae7e918960cf78d4b2cccd69041e9160e97fdbd",
+}
+
+SUPPORTED_CATALOG_URLS = [
+    "https://github.com/rundesk-ai/skills",
+    "https://github.com/rundesk-ai/rundesk-skills",
+    "https://github.com/rundesk-ai/rundesk-skills-apple",
+    "https://github.com/rundesk-ai/rundesk-skills-integrations",
+    "https://github.com/rundesk-ai/rundesk-skills-google",
+    "https://github.com/rundesk-ai/rundesk-skills-gamedev",
+    "https://github.com/rundesk-ai/desk-cli",
+]
 
 #: Standard library names a module in `utils/` might plausibly be given. Not the whole library —
 #: nobody is going to write `utils/xml.py` — just the ones that describe what a shared module here
@@ -355,14 +436,14 @@ class TheTreePointsOneWay(support.Isolated):
         # A name in `LIVES_BY` is a promise the file is really given, so that is the direction
         # checked. `CLAUDE.md` is placed and is not classified separately because it is the same
         # bytes as `AGENTS.md`. Standing rules are loaded by each provider under its native name;
-        # the invariant prompt only has to tell every brain to open non-native `MEMORY.md`.
+        # the operating prompt identifies that layer without reopening or restating any home file.
         from rundesk.agents import pages
         from rundesk.providers import environment, instructions
         self.assertTrue(pages.PAGES, "agents.pages places nothing at all")
         self.assertEqual(set(), set(environment.LIVES_BY) - set(pages.PAGES),
                          "providers.environment classifies an edit to a file no release places")
-        self.assertIn("MEMORY.md", instructions.CORE)
-        self.assertNotIn("AGENTS.md", instructions.CORE)
+        for page in pages.PAGES:
+            self.assertNotIn(page, instructions.CORE)
 
     def test_a_step_is_still_held_to_the_layer_rule(self):
         # `named_in` stops at the package's own modules so a step does not have to be listed in a
@@ -432,6 +513,157 @@ class TheTwoLayersSpellADelegationTheSameWay(support.Isolated):
                                  (landed.conversation,)).fetchone()
         self.assertEqual((kept.FROM_AGENT, kept.source_id_for("ava", 12)),
                          (stood["source"], stood["source_id"]))
+
+
+#: Written the way argparse prints it, so the two spellings of one flag are one column.
+FLAG_SPELLINGS = {"-n": "-n, --lines"}
+
+
+class TheCommandSurfaceIsPublished(unittest.TestCase):
+    """Every verb the parser offers appears in `docs/api/README.md`, read off the parser itself.
+
+    **The one page that claims to be complete is the one nothing was checking.** Its own opening
+    line calls itself every operation Rundesk offers, and a verb added to `cli.py` reaches a person
+    through `--help` whether or not anybody remembered the page — so the page drifts silently and
+    the drift is invisible to the person it misleads. Five whole groups had gone missing from it
+    before this case existed.
+
+    The block is written for a reader, so it compresses: `[list]` for a sub-verb that also runs
+    bare, brackets around anything optional. Both are undone here rather than banned there, because
+    a listing nobody wants to read is a listing that stops being maintained.
+    """
+
+    def published(self):
+        """The verb block, with the reader's compressions undone."""
+        page = (support.CHECKOUT / "docs" / "api" / "README.md").read_text(encoding="utf-8")
+        block = page.split("```sh", 1)[1].split("```", 1)[0]
+        plain = block.replace("[", " ").replace("]", " ").replace("|", " ")
+        return [" ".join(line.split()) for line in plain.splitlines() if line.strip()]
+
+    def offered(self, parser, named=()):
+        """Every command path the parser answers, and the flags each one takes."""
+        found = {named: {flag for action in parser._actions
+                         for flag in action.option_strings if flag not in ("-h", "--help")}}
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for name, under in action.choices.items():
+                    # `_oauth` is suppressed from `--help` and exists for an inherited descriptor,
+                    # never for a person. A page that published it would be documenting plumbing.
+                    if not name.startswith("_"):
+                        found.update(self.offered(under, (*named, name)))
+        return found
+
+    def test_every_verb_the_parser_offers_is_on_the_page(self):
+        lines = self.published()
+        for named, flags in sorted(self.offered(cli.build_parser()).items()):
+            if not named:
+                continue
+            verb = "rundesk " + " ".join(named)
+            with self.subTest(verb=verb):
+                shown = [line for line in lines
+                         if line == verb or line.startswith(verb + " ")]
+                self.assertTrue(shown, f"{verb} is offered and is not on docs/api/README.md")
+                said = " ".join(shown)
+                for flag in sorted(flags):
+                    self.assertIn(FLAG_SPELLINGS.get(flag, flag), said,
+                                  f"{verb} takes {flag} and the page does not say so")
+
+    def test_the_count_the_page_claims_is_the_count_the_parser_offers(self):
+        # The opening line names the number in words. A verb added without touching the page leaves
+        # a page that is wrong twice — in what it lists, and in what it claims to have listed.
+        page = (support.CHECKOUT / "docs" / "api" / "README.md").read_text(encoding="utf-8")
+        offered = len(cli.offered(cli.build_parser()))
+        self.assertEqual(22, offered, "the count below was written for twenty-two groups")
+        self.assertIn("Twenty-two commands", page)
+
+
+class AgentGuideContract(unittest.TestCase):
+    def test_guides_are_identical_and_keep_the_required_heading_order(self):
+        agents = (support.CHECKOUT / "AGENTS.md").read_bytes()
+        claude = (support.CHECKOUT / "CLAUDE.md").read_bytes()
+
+        self.assertEqual(agents, claude, "AGENTS.md and CLAUDE.md must be byte-identical")
+        headings = [
+            line for line in agents.decode("utf-8").splitlines()
+            if re.match(r"^#{1,2} ", line)
+        ]
+        self.assertEqual(AGENT_GUIDE_HEADINGS, headings)
+        self.assertIn(b"./dev status", agents)
+        self.assertNotIn(b'RUNDESK_HOME="$(mktemp -d)" ./dev status', agents)
+
+    def test_repository_templates_keep_the_required_heading_order(self):
+        pull_request = (support.CHECKOUT / ".github" / "pull_request_template.md").read_text(
+            encoding="utf-8")
+        self.assertEqual(
+            PR_TEMPLATE_HEADINGS,
+            [line for line in pull_request.splitlines() if line.startswith("## ")])
+        for anchor in PR_TEMPLATE_ANCHORS:
+            with self.subTest(pull_request_anchor=anchor):
+                self.assertIn(anchor, pull_request)
+        issue_root = support.CHECKOUT / ".github" / "ISSUE_TEMPLATE"
+        self.assertEqual(
+            set(ISSUE_TEMPLATE_HEADINGS) | {"config.yml"},
+            {path.name for path in issue_root.iterdir() if path.is_file()})
+        self.assertEqual(
+            b"blank_issues_enabled: false\n",
+            (issue_root / "config.yml").read_bytes())
+        for name, expected in ISSUE_TEMPLATE_HEADINGS.items():
+            with self.subTest(template=name):
+                issue_bytes = (issue_root / name).read_bytes()
+                issue = issue_bytes.decode("utf-8")
+                self.assertEqual(
+                    ISSUE_TEMPLATE_DIGESTS[name],
+                    hashlib.sha256(issue_bytes).hexdigest())
+                self.assertEqual(ISSUE_TEMPLATE_FRONTMATTER[name], issue.splitlines()[:7])
+                self.assertIn("🤖 by <Agent>", issue)
+                self.assertEqual(
+                    expected,
+                    [line for line in issue.splitlines() if line.startswith("## ")])
+
+    def test_readme_and_docs_index_link_the_catalog_guide(self):
+        # The docs index lists homes rather than pages, so the guide is reached through the index of
+        # the home that owns it. Both paths still have to lead somebody there.
+        for path, expected in (
+                (support.CHECKOUT / "README.md", "docs/extending/catalogs.md"),
+                (support.CHECKOUT / "docs" / "README.md", "extending/"),
+                (support.CHECKOUT / "docs" / "extending" / "README.md", "catalogs.md")):
+            with self.subTest(path=str(path.relative_to(support.CHECKOUT))):
+                self.assertIn(expected, path.read_text(encoding="utf-8"))
+
+    def test_readme_presents_the_development_team_with_its_linked_banner(self):
+        readme = (support.CHECKOUT / "README.md").read_text(encoding="utf-8")
+        banner = support.CHECKOUT / "assets" / "readme" / "rundesk-team-development-banner.png"
+        self.assertTrue(banner.is_file())
+        self.assertIn('href="https://github.com/rundesk-ai/rundesk-team-development"', readme)
+        self.assertIn('src="assets/readme/rundesk-team-development-banner.png"', readme)
+        self.assertIn("docs/extending/catalogs.md#building-a-team-catalog", readme)
+
+    def test_catalog_guide_preserves_the_license_contract(self):
+        guide = (support.CHECKOUT / "docs" / "extending" / "catalogs.md").read_text(encoding="utf-8")
+        for required in (
+            "├── LICENSE                        required repository license",
+            "├── THIRD_PARTY_NOTICES.md         only when adapted work requires attribution",
+            "the upstream license and required notices",
+            "Never remove or weaken an upstream",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, guide)
+
+    def test_readme_lists_every_supported_first_party_catalog(self):
+        readme = (support.CHECKOUT / "README.md").read_text(encoding="utf-8")
+        directory = readme.split("#### Supported first-party catalogs", 1)[1].split(
+            "The skills under this repository's `src/skills/`", 1)[0]
+        for url in SUPPORTED_CATALOG_URLS:
+            with self.subTest(url=url):
+                self.assertIn(url, directory)
+
+    def test_readme_shell_examples_have_no_angle_bracket_metavariables(self):
+        readme = (support.CHECKOUT / "README.md").read_text(encoding="utf-8")
+        shell_blocks = re.findall(r"^```(?:sh|bash)\n(.*?)^```", readme, re.M | re.S)
+        self.assertTrue(shell_blocks, "README.md contains no shell example to check")
+        for block in shell_blocks:
+            with self.subTest(block=block.splitlines()[0] if block.splitlines() else ""):
+                self.assertIsNone(re.search(r"<[^>\n]+>", block))
 
 
 if __name__ == "__main__":

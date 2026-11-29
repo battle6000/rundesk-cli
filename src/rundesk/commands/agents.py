@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from rundesk.agents import delegating, directory, migration, pages, records
 from rundesk.channels import hosting
-from rundesk.commands import Subcommands, as_written, failed
+from rundesk.commands import Subcommands, as_written, failed, print_json
 from rundesk.core import paths
 from rundesk.exits import FAILED, OK
 from rundesk.gateways import job, standing
@@ -58,6 +58,13 @@ NOT_PROVEN = ("the provider is recorded and not proven — check it with: "
 #: about what belongs in it.
 WHAT_IT_IS_FOR = ("what it is for, in one sentence — what another agent reads while deciding "
                   "whether to delegate to it")
+
+#: The listing keeps the difference between a description nobody supplied, one a legacy record
+#: cannot expose, and one whose records could not be read. A marker rather than an empty cell makes
+#: the answer visible in a wide table and keeps an empty value from looking like a layout failure.
+NOT_DESCRIBED = "not described"
+EMPTY_DESCRIPTION = "empty description"
+DESCRIPTION_NOT_AVAILABLE = "not available"
 
 #: The same spellings every yes-or-no setting on the install accepts. Kept here because this value
 #: belongs to one agent's SQLite configuration, not to the install-wide JSON configuration.
@@ -112,9 +119,13 @@ def register(sub: Subcommands) -> None:
     # imports. The shadow would be local to this function and harmless today, and the day somebody
     # adds a line here that wants the store it would be a `NoneType has no attribute` from a parser.
     kept_here = sub.add_parser("agents", help="the agents this install keeps")
+    kept_here.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                           help="write one machine-readable JSON response")
     what = kept_here.add_subparsers(dest="what", metavar="<what>")
 
-    what.add_parser("list", help="every agent this install keeps, and what is behind it")
+    listed = what.add_parser("list", help="every agent this install keeps, and what is behind it")
+    listed.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="write one machine-readable JSON response")
 
     new = what.add_parser("add", help="make an agent")
     new.add_argument("agent", metavar="<agent>", help="what to call it")
@@ -123,8 +134,6 @@ def register(sub: Subcommands) -> None:
     new.add_argument("--alias", metavar="<alias>", default=None,
                      help="a registered additional account for that provider")
     new.add_argument("--describes", metavar="<text>", default=None, help=WHAT_IT_IS_FOR)
-    new.add_argument("--role", choices=pages.ROLES, default=pages.DEFAULT_ROLE,
-                     help="how it works: domain (default) or specialist")
 
     changed = what.add_parser("configure", help="change what an agent is configured with")
     changed.add_argument("agent", metavar="<agent>", help="which one, as `rundesk agents` lists it")
@@ -133,8 +142,6 @@ def register(sub: Subcommands) -> None:
     changed.add_argument("--alias", metavar="<alias>", default=None,
                          help="a registered additional account; requires --provider")
     changed.add_argument("--describes", metavar="<text>", default=None, help=WHAT_IT_IS_FOR)
-    changed.add_argument("--role", choices=pages.ROLES, default=None,
-                         help="change its operating role; existing rules are not replaced")
     changed.add_argument("--self-improve", metavar="<true|false>", default=None,
                          help="whether Rundesk runs automatic self improvement; yes or no")
     delegation = changed.add_mutually_exclusive_group()
@@ -160,13 +167,12 @@ def cmd_agents(args: argparse.Namespace) -> int:
 
     what = getattr(args, "what", None)
     if what in (None, "list"):
-        return _listed()
+        return _listed(getattr(args, "json", False))
     if what == "add":
-        return _made(args.agent, args.provider, args.describes, args.role, args.alias)
+        return _made(args.agent, args.provider, args.describes, args.alias)
     if what == "configure":
-        return _configured(args.agent, args.provider, args.describes, args.role, args.self_improve,
-                           args.alias, args.delegate_to, args.delegate_to_any,
-                           args.delegate_to_none)
+        return _configured(args.agent, args.provider, args.describes, args.self_improve, args.alias,
+                           args.delegate_to, args.delegate_to_any, args.delegate_to_none)
     if what == "remove":
         return _forgotten(args.agent, args.confirm)
 
@@ -175,7 +181,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
     raise AssertionError(f"agents {what} is registered on the parser and answered by nothing")
 
 
-def _listed() -> int:
+def _listed(as_json: bool = False) -> int:
     """Every agent there is, in name order, with what is recorded behind it.
 
     Where they stand is printed even when there are none, for the reason `backups` prints it: "no
@@ -192,29 +198,75 @@ def _listed() -> int:
     except OSError as why:
         return _failed(str(why), "nothing was listed")
 
+    if as_json:
+        print_json({"agents": [_json_agent(name) for name in there]})
+        return OK
+
     print(f"agents in {at}")
     if not there:
         print("        no agents yet — add one with: "
               "rundesk agents add <agent> --provider <provider>")
         return OK
-    grouped = {role: [] for role in pages.ROLES}
+    rows = []
     for name in there:
-        provider, role, self_improve, delegates_to = _configuration_of(name)
-        grouped.setdefault(role, []).append(
-            (name, provider, _skills_of(name), delegates_to, self_improve))
-    for role in pages.ROLES:
-        print(f"\n{role.capitalize()} agents")
-        rows = grouped[role]
-        if rows:
-            as_table(("AGENT", "PROVIDER", "SKILLS", "DELEGATES TO", "SELF-IMPROVE"), rows)
-        else:
-            print("        none")
-    for role, rows in grouped.items():
-        if role in pages.ROLES:
-            continue
-        print(f"\nAgents whose role cannot be read ({role})")
-        as_table(("AGENT", "PROVIDER", "SKILLS", "DELEGATES TO", "SELF-IMPROVE"), rows)
+        provider, description, self_improve, delegates_to = _configuration_of(name)
+        rows.append((name, provider, description, _skills_of(name), delegates_to, self_improve))
+    as_table(("AGENT", "PROVIDER", "DESCRIPTION", "SKILLS", "DELEGATES TO", "SELF-IMPROVE"), rows)
     return OK
+
+
+def _json_agent(name: str) -> Dict[str, Any]:
+    """One agent's listed configuration without translating it into table text."""
+    listed: Dict[str, Any] = {
+        "name": name,
+        "record_status": "readable",
+        "provider": None,
+        "description": {"status": "unavailable", "value": None},
+        "skills": _json_skills(name),
+        "delegation": None,
+        "self_improve": None,
+    }
+    try:
+        settled = records.read(directory.records(name))
+        provider = str(settled["provider_name"])
+        alias = str(settled["provider_alias"]) if settled.get("provider_alias") else None
+        scope = delegating.decoded(settled.get("delegates_to"))
+        listed.update({
+            "provider": {"name": provider, "alias": alias},
+            "description": _json_description(settled),
+            "delegation": {
+                "scope": "any" if scope is None else ("none" if not scope else "allowlist"),
+                "agents": [] if scope is None else list(scope),
+            },
+            "self_improve": bool(settled["self_improve"]),
+        })
+    except records.NotThere:
+        listed["record_status"] = "not_found"
+    except (delegating.Refused, directory.Refused, records.Unreadable, OSError, sqlite3.Error,
+            KeyError):
+        listed["record_status"] = "unreadable"
+    return listed
+
+
+def _json_description(settled: Dict[str, Any]) -> Dict[str, Any]:
+    """A description value with legacy missing, unset, and empty states preserved."""
+    if "describes" not in settled:
+        return {"status": "unavailable", "value": None}
+    value = settled["describes"]
+    if value is None:
+        return {"status": "not_described", "value": None}
+    flattened = " ".join(str(value).split())
+    if not flattened:
+        return {"status": "empty", "value": ""}
+    return {"status": "available", "value": flattened}
+
+
+def _json_skills(name: str) -> Dict[str, Any]:
+    """Current granted skill names, keeping an unreadable directory distinct from none."""
+    try:
+        return {"status": "readable", "names": [one.name for one in grants.held(name)]}
+    except OSError:
+        return {"status": "unreadable", "names": []}
 
 
 def _skills_of(name: str) -> str:
@@ -226,7 +278,7 @@ def _skills_of(name: str) -> str:
 
 
 def _configuration_of(name: str) -> Tuple[str, str, str, str]:
-    """The three listed settings of one agent, or why they could not be answered.
+    """The four listed settings of one agent, or why they could not be answered.
 
     The two ways it cannot be answered are kept apart, because they are different situations:
     records that have gone away between the listing and the reading, and records that are there and
@@ -235,20 +287,34 @@ def _configuration_of(name: str) -> Tuple[str, str, str, str]:
     """
     try:
         settled = records.read(directory.records(name))
-        role = str(settled["role"])
-        if role not in pages.ROLES:
-            raise KeyError("role")
         provider = str(settled["provider_name"])
         if settled.get("provider_alias"):
             provider += f" ({settled['provider_alias']})"
-        return (provider, role,
-                as_written(bool(settled["self_improve"])),
+        return (provider, _shown_description(settled), as_written(bool(settled["self_improve"])),
                 delegating.shown(delegating.decoded(settled.get("delegates_to"))))
     except records.NotThere:
-        return "? — its records are not there", "?", "?", "?"
+        marker = "? — its records are not there"
+        return marker, marker, "?", "?"
     except (delegating.Refused, directory.Refused, records.Unreadable, OSError, sqlite3.Error,
             KeyError):
-        return "? — its records cannot be read", "?", "?", "?"
+        marker = "? — its records cannot be read"
+        return marker, marker, "?", "?"
+
+
+def _shown_description(settled: Dict[str, Any]) -> str:
+    """The stored delegation description, with empty, missing, and unreadable kept distinct.
+
+    Descriptions are bounded at write time, but old records can hold whitespace or lack the nullable
+    column altogether. Flattening whitespace keeps a stored sentence from creating a second table
+    row, while punctuation remains exactly as supplied.
+    """
+    if "describes" not in settled:
+        return DESCRIPTION_NOT_AVAILABLE
+    value = settled["describes"]
+    if value is None:
+        return NOT_DESCRIBED
+    flattened = " ".join(str(value).split())
+    return flattened or EMPTY_DESCRIPTION
 
 
 def _the_skill_every_agent_holds(agent: str) -> str:
@@ -278,6 +344,45 @@ def _the_skill_every_agent_holds(agent: str) -> str:
     return f"skill     {held.catalog}/{held.skill} — how it operates this install"
 
 
+def _the_delegation_skill(agent: str, enabled: bool) -> str:
+    """Align ``delegating-work`` with whether this agent may delegate by name.
+
+    The scope is the authority and the grant is its conditional procedure. Keeping the two in the
+    same command prevents inbound-only specialists from paying for irrelevant routing guidance and
+    prevents a newly enabled delegator from having authority it lacks the workflow to use well.
+
+    This follows a completed agent write, so failure is reported as an incomplete reconciliation,
+    never as though the configuration did not move. The next ``rundesk update`` retries the same
+    invariant for every agent.
+    """
+    try:
+        held = grants.holding(agent, library.DELEGATING_SKILL)
+        if enabled:
+            if held is not None:
+                if held.address == library.DELEGATING:
+                    return ""
+                source = held.address or "an owner-managed entry"
+                return (f"note      {library.DELEGATING} could not be given because "
+                        f"{library.DELEGATING_SKILL} already stands from {source}; it was left alone")
+            given = grants.granted(agent, library.look_up(library.DELEGATING))
+            return f"skill     {given.catalog}/{given.skill} — how it delegates work"
+        if held is None:
+            return ""
+        if held.address != library.DELEGATING:
+            return (f"note      {library.DELEGATING_SKILL} is not the bundled delegation grant; "
+                    "it was left alone while named delegation was disabled")
+        grants.revoked(agent, library.DELEGATING_SKILL)
+        return f"skill     {library.DELEGATING} — removed while named delegation is disabled"
+    except grants.NotPresented as why:
+        action = "granted" if enabled else "removed"
+        return (f"note      {library.DELEGATING} was {action}, but its provider links could not "
+                f"be aligned ({why}) — rundesk update repairs them")
+    except GRANTING_TROUBLE as why:
+        action = "given" if enabled else "removed"
+        return (f"note      {library.DELEGATING} could not be {action} ({why}) — "
+                "rundesk update retries it")
+
+
 def _the_pages_it_lives_by(home: Path) -> str:
     """Say which files this agent was given, or which it did not get. Never silence.
 
@@ -296,7 +401,7 @@ def _the_pages_it_lives_by(home: Path) -> str:
 
 
 def _made(name: str, provider: Optional[str], describes: Optional[str] = None,
-          role: str = pages.DEFAULT_ROLE, provider_alias: Optional[str] = None) -> int:
+          provider_alias: Optional[str] = None) -> int:
     """Make an agent, and say what was made — one named thing at a time.
 
     The provider is checked here before anything is built, so somebody who left it out is told what
@@ -320,19 +425,20 @@ def _made(name: str, provider: Optional[str], describes: Optional[str] = None,
             # `directory.made` takes this reentrant lock while the directory moves. Keeping the
             # account lookup and creation in the same outer decision prevents alias removal from
             # landing between validation and the durable agent reference.
-            at = directory.made(name, durable_provider, describes or "", role, provider_alias)
+            at = directory.made(
+                name, durable_provider, describes or "", provider_alias=provider_alias)
     except TROUBLE as why:
         return _failed(str(why), "nothing was made")
 
     print(f"agent {name} added")
     print(f"        provider  {_shown_provider(provider or '', provider_alias)}")
-    print(f"        role      {role}")
     print(f"        home      {at / directory.HOME}")
     print(f"        logs      {at / directory.LOGS}")
     print(f"        records   {at / directory.RECORDS}")
     print(f"        {_the_pages_it_lives_by(at / directory.HOME)}")
     print(f"        workspace {', '.join(f'{area}/' for area in pages.AREAS)} — agent-owned work, organized")
     print(f"        {_the_skill_every_agent_holds(name)}")
+    print(f"        {_the_delegation_skill(name, True)}")
     if job.name_trouble(name):
         print(f"        note      {NO_JOB_EVER}")
     print(f"        note      {NOT_PROVEN}")
@@ -340,7 +446,7 @@ def _made(name: str, provider: Optional[str], describes: Optional[str] = None,
 
 
 def _configured(name: str, provider: Optional[str], describes: Optional[str] = None,
-                role: Optional[str] = None, self_improve: Optional[str] = None,
+                self_improve: Optional[str] = None,
                 provider_alias: Optional[str] = None,
                 delegate_to: Optional[List[str]] = None,
                 delegate_to_any: bool = False, delegate_to_none: bool = False) -> int:
@@ -361,13 +467,12 @@ def _configured(name: str, provider: Optional[str], describes: Optional[str] = N
     different answers here — `None` means the flag was absent, and `""` means somebody typed it.
     """
     changing_delegation = delegate_to is not None or delegate_to_any or delegate_to_none
-    if (provider is None and describes is None and role is None and self_improve is None
+    if (provider is None and describes is None and self_improve is None
             and provider_alias is None
             and not changing_delegation):
         return _failed(f"nothing was named to change about {name}",
                        f"change one with: rundesk agents configure {name} --provider <provider>",
                        f"or: rundesk agents configure {name} --describes <text>",
-                       f"or: rundesk agents configure {name} --role <domain|specialist>",
                        f"or: rundesk agents configure {name} --self-improve <true|false>",
                        f"or: rundesk agents configure {name} --delegate-to <agent>",
                        "nothing was changed")
@@ -390,6 +495,7 @@ def _configured(name: str, provider: Optional[str], describes: Optional[str] = N
             return _failed(f"self improvement wants yes or no, and was given {self_improve!r}",
                            "nothing was changed")
 
+    delegation_skill = ""
     try:
         with locking.only_one(paths.lock(), "this install"):
             # Scope and provider-account validation and their one write are an install-state
@@ -421,14 +527,16 @@ def _configured(name: str, provider: Optional[str], describes: Optional[str] = N
                 # `None` rather than `""`, so an agent nobody has described and one described as
                 # nothing stay the same answer — which is what taking a description away means.
                 moving["describes"] = describes.strip() or None
-            if role is not None:
-                moving["role"] = role
             if improving is not None:
                 moving["self_improve"] = improving
             if changing_delegation:
                 moving["delegates_to"] = delegating.encoded(
                     None if delegate_to_any else scope)
             records.stated(directory.records(name), moving)
+            if changing_delegation:
+                # The same install lock guards direct handoff admission. Keep authority and its
+                # workflow grant in one serialized change so no turn can enter between them.
+                delegation_skill = _the_delegation_skill(name, not delegate_to_none)
     except delegating.Refused as why:
         return _failed(str(why), "nothing was changed")
     except TROUBLE as why:
@@ -440,9 +548,6 @@ def _configured(name: str, provider: Optional[str], describes: Optional[str] = N
     if describes is not None:
         said = describes.strip()
         print(f"{name}: is for {said}" if said else f"{name}: is described by nothing now")
-    if role is not None:
-        print(f"{name}: role is now {role}")
-        print("        existing AGENTS.md and CLAUDE.md were not changed")
     if improving is not None:
         print(f"{name}: self improvement is now {'on' if improving else 'off'}")
     if changing_delegation:
@@ -452,6 +557,8 @@ def _configured(name: str, provider: Optional[str], describes: Optional[str] = N
             print(f"{name}: may now delegate to {delegating.shown(scope)}")
         else:
             print(f"{name}: may not delegate to another named agent now")
+        if delegation_skill:
+            print(f"        {delegation_skill}")
     return OK
 
 

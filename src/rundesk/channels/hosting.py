@@ -82,10 +82,11 @@ import fcntl
 import itertools
 import json
 import os
+import signal
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Protocol, Sequence
+from typing import Any, Dict, List, NamedTuple, Optional, Protocol, Sequence, Set, Tuple
 
 from rundesk.agents import directory
 from rundesk.channels import adapters, arriving, credentials, kept
@@ -112,6 +113,20 @@ ERRORS = "stderr.log"
 #: for exactly that reason.
 WILL_NOT_START = "will-not-start.json"
 
+#: **Test only.** Names one deterministic SIGKILL point for an end-to-end failure run (the Max
+#: contract's §20 F4 and F5), and is inert unless set. Handed on to an adapter alone of everything
+#: in this process's environment, because the adapter half of the pair is a point inside it.
+KILL_AT = "RUNDESK_TEST_KILL_AT"
+#: The gateway's own point: after a fresh message is recorded and its receipt said, before a turn.
+AFTER_RECORD = "gateway-after-record"
+#: **Test only.** This process's kill points, by `(channel, point)`, between arming and the kill
+#: (`_TEST_KILLING`) and never to fire here (`_TEST_KILL_INERT`, its marker could not be made). The
+#: pending sweep reads both under `_TEST_KILL_LOCK`, the lock arming takes, so it never sees the
+#: marker this process just made while the kill is still on its way.
+_TEST_KILL_LOCK = threading.Lock()
+_TEST_KILLING: Set[Tuple[Path, str]] = set()
+_TEST_KILL_INERT: Set[Tuple[Path, str]] = set()
+
 #: When an adapter's error file is worth moving aside, and how many are kept. The same shape and the
 #: same reasoning as everywhere else: a channel that reconnects noisily for a week must not be able
 #: to fill a disk, and the beginning of the trouble is the part worth keeping.
@@ -122,6 +137,12 @@ ERRORS_KEPT = 3
 #: a platform that is refusing us, short enough that an owner does not notice. The number the build
 #: this replaces settled on.
 AGAIN_AFTER = 10.0
+
+#: How long a live adapter may remain disconnected before this gateway replaces it. The adapter's
+#: own client gets the first chance to reconnect; this is the bounded escape hatch for a client that
+#: stays alive after a network outage but no longer has a usable platform session. Two minutes gives
+#: a brief internet interruption room to recover without a process restart.
+DISCONNECTED_AFTER = 120.0
 
 #: The exit code an adapter uses for a failure that starting it again cannot fix: a token that has
 #: been revoked, a close code the platform will answer with for ever. `78` is `EX_CONFIG`, which is
@@ -248,7 +269,7 @@ SAID_LINE_AT_MOST = 500
 #: the quote keeps its shape, because a quoted code block that lost its newlines would be unreadable,
 #: and is clipped instead.
 #:
-#: **Bounded here and not only in the adapter.** `docs/adapters.md` asks an adapter to narrow a
+#: **Bounded here and not only in the adapter.** `docs/extending/adapters.md` asks an adapter to narrow a
 #: display name before it sends one, and the shipped one does — but a bound that lives only on the
 #: far side of a seam is a bound a third-party adapter can be wrong about, and being wrong about it
 #: reaches a prompt. The numbers are the previous build's, which settled on them for this exact pair.
@@ -259,6 +280,12 @@ A_NAME_AT_MOST = 80
 #: and a longer bound for that reason — it may hold both a room and the server it stands in, each
 #: named by whoever made it.
 A_PLACE_AT_MOST = 140
+
+#: How long the handle an adapter hands over for mentioning the speaker may be (R-CH-40). A handle
+#: is the platform's own markup around one id — `<@U012ABCDEF>`, `<@123456789012345678>` — so
+#: anything longer, or anything with a space in it, is not one and is dropped rather than clipped:
+#: half a handle mentions nobody and teaches the brain a token that arrives inert.
+A_MENTION_AT_MOST = 64
 
 #: Said at the end of a quote that did not fit, so that a brain reading it knows it is reading part.
 #: Without it a clipped quote is indistinguishable from somebody who stopped mid-sentence.
@@ -431,6 +458,17 @@ class Running(NamedTuple):
     #: adapter's output knows, and the gateway's own loop is what waits. `None` on an adapter this
     #: process did not start, which is also one it never speaks to.
     connected: Optional[threading.Event] = None
+    #: The monotonic moment this adapter reported its platform connection gone, or `None` while it
+    #: has never disconnected or has successfully reconnected. Kept on the running record so the
+    #: gateway loop can replace a live but unreachable adapter without confusing a short reconnect
+    #: with a failure.
+    disconnected_at: Optional[float] = None
+    #: Ready/loop only signal these. Snapshot sampling never runs on the stdout reader.
+    snapshot_requested: Optional[threading.Event] = None
+    snapshot_forced: Optional[threading.Event] = None
+    snapshot_stopped: Optional[threading.Event] = None
+    snapshotting: Optional[threading.Thread] = None
+    snapshot_lock: Optional[threading.Lock] = None
 
 
 class Watching(NamedTuple):
@@ -602,13 +640,20 @@ def looked(agent: str, where: Path, watching: Watching,
     if answering is not None:
         with contextlib.suppress(Exception):
             _answered_pending(agent, watching, answering)
+    for one in list(watching.running.values()):
+        if one.snapshot_requested is not None and one.connected is not None and one.connected.is_set():
+            one.snapshot_requested.set()
     return watching
 
 
 def _answered_pending(agent: str, watching: Watching, answering: Answering) -> None:
     """Recover messages whose original gateway ended before a turn could claim them."""
+    # A channel whose test-only F4 point is armed is left alone until it fires: its listener has
+    # committed the message and is on its way to the kill, and a turn started here in that window
+    # would be killed with it instead of left for the replacement gateway this point exists to test.
     connected = tuple(kind for kind, running in watching.running.items()
-                      if running.connected is not None and running.connected.is_set())
+                      if running.connected is not None and running.connected.is_set()
+                      and not _armed_for_a_test(at(agent, kind), AFTER_RECORD))
     after, started, conversations_started = 0, 0, set()
     while started < PENDING_STARTED_AT_MOST:
         pending_page = arriving.pending_on_channels(
@@ -658,7 +703,8 @@ def stopping(agent: str, where: Path, watching: Watching, within: float) -> Watc
 
 
 def marked(agent: str, where: Path, watching: Watching, kind: str, place: str,
-           state: str, external_id: Optional[str] = None) -> bool:
+           state: str, external_id: Optional[str] = None,
+           work: Optional[str] = None, work_for: Optional[str] = None) -> bool:
     """Tell a channel what a turn is doing. `False` when nothing was reading that adapter.
 
     **This module owns the wire and never the word.** `seen` is its own — a message arriving is the
@@ -674,10 +720,19 @@ def marked(agent: str, where: Path, watching: Watching, kind: str, place: str,
     said = {"do": "state", "place": place, "state": state}
     if external_id:
         said["external_id"] = external_id
+    if work is not None:
+        said["work"] = work
+        if work_for is not None:
+            said["for"] = work_for
     with contextlib.suppress(Exception):
         _said_to(where, one, said)
         return True
     return False
+
+
+def work_record(where: Path, one: Running, record: Dict[str, Any]) -> bool:
+    """Carry provider-owned work facts under the adapter's ordinary write lock."""
+    return _said_to(where, one, dict(record, do="work"))
 
 
 def doing(agent: str, where: Path, watching: Watching, kind: str, place: str,
@@ -721,7 +776,7 @@ def doing(agent: str, where: Path, watching: Watching, kind: str, place: str,
 
 def delegating(agent: str, where: Path, watching: Watching, kind: str, place: str,
                state: str, to_agent: str, delegation_id: str,
-               elapsed: str = "") -> bool:
+               elapsed: str = "", provider: str = "", provider_alias: str = "") -> bool:
     """What is happening to work this agent handed to another one (R-DEL-16).
 
     **Its own record rather than an `activity` line**, because the two are different news and the
@@ -731,11 +786,18 @@ def delegating(agent: str, where: Path, watching: Watching, kind: str, place: st
     where it happened. It also carries what no activity line has anywhere to put: how long the work
     has been out.
 
-    **The words are `delegations`', the marks are the adapter's.** Four fields cross and no more —
-    the closed state, who has it, which ask, and how long — and what a person is *shown* is the
-    surface's, exactly as it is for a turn's four marks and for the cost line. A sentence composed
-    here with an emoji in it would be this product deciding what Discord's small print looks like,
-    for every surface that will ever exist.
+    **The words are `delegations`', the marks are the adapter's.** Six fields cross and no more —
+    the closed state, who has it, which ask, how long, and which brain is doing it — and what a
+    person is *shown* is the surface's, exactly as it is for a turn's four marks and for the cost
+    line. A sentence composed here with an emoji in it would be this product deciding what Discord's
+    small print looks like, for every surface that will ever exist.
+
+    **`provider` is the canonical effective one and never the requested spelling.** What a room
+    reads has to be the brain actually doing the work: a delegation asked for by a relative path, or
+    asked for with only half an override, is admitted against a provider resolved once — and a
+    notice quoting the request would name something that may not be what ran. `provider_alias` is
+    the account inside that provider where one is known, which is the same pair `rundesk asked show`
+    calls the effective provider and effective account alias.
 
     **`elapsed` arrives as words and not as a number**, for the reason the cost line does: how long
     something took is rendered once, by `delivery.duration`, for every platform. Sent as seconds it
@@ -754,6 +816,15 @@ def delegating(agent: str, where: Path, watching: Watching, kind: str, place: st
     # a surface handed `""` has to decide what that meant; handed nothing, there is nothing to say.
     if elapsed:
         said["elapsed"] = elapsed
+    # The same rule again, and it is what "omit an unknown provider" means here: a delegation
+    # admitted before a provider travelled with one has no answer to give, and a surface handed `""`
+    # would have to invent what an unnamed brain looks like.
+    if provider:
+        said["provider"] = provider
+        # **Only ever beside a provider.** An account alias on its own names an account of nothing,
+        # and the pair is meaningless split.
+        if provider_alias:
+            said["provider_alias"] = provider_alias
     with contextlib.suppress(Exception):
         _said_to(where, one, said)
         return True
@@ -777,7 +848,9 @@ def told(agent: str, where: Path, watching: Watching, kind: str, place: str,
          pieces: List[str], sending: Sequence[naming.Sending] = (),
          answering: Optional[str] = None, cost: str = "",
          landed_within: float = 0.0, noting: Optional[List[str]] = None,
-         refusals: Optional[List[str]] = None) -> bool:
+         refusals: Optional[List[str]] = None, notice: bool = False,
+         remark: bool = False, to_sender: str = "", to_place: str = "",
+         threaded: str = "") -> bool:
     """Send something to a place through a running adapter. `False` when there is nothing to send it.
 
     `False` rather than an exception: a notice that could not be delivered because the adapter is
@@ -825,6 +898,44 @@ def told(agent: str, where: Path, watching: Watching, kind: str, place: str,
     that way: an adapter is free to acknowledge nothing at all, so silence and success arrive here
     identically. What an empty list means is *nobody said this was refused*, which is the honest
     reading and the one `_delivered` in `providers.answering` acts on.
+
+    `remark` says this delivery is something the agent said **on the way to** its answer rather
+    than the answer itself (R-CAD-27, R-CH-19). One producer sets it — `providers.answering.remark` — and it
+    is the only thing that tells the two apart on the far side of the seam, because the text of a
+    remark and the text of an answer are both prose an agent wrote. A surface that shows running
+    commentary goes on showing every delivery and ignores the field, which is what the shipped
+    Discord adapter does; one whose whole shape is *the answer and nothing else* drops it, which is
+    what the shipped Slack adapter does. **Never inferred from the text**: what phase a brain was in
+    is known here and nowhere else, and a surface guessing it from what the words look like is the
+    same defect as guessing a mention from a display name.
+
+    `notice` says nobody prompted this delivery in one conversation. The ordinary `place` stays as
+    its compatible primary destination, while an adapter that can address allowed people
+    individually may give each one a copy. Direct answers and remarks leave it false, so one
+    person's conversation is never widened into everybody's notification.
+
+    **`to_sender` and `to_place` name one destination and supersede `place`**, for the caller that
+    was given a destination rather than inheriting the channel's. Exactly one of them says
+    something. They cross as the ids themselves because a sender id is not a conversation on either
+    shipped platform and a place id is not the string an adapter composed for a place — resolving
+    either needs the platform, and rundesk holds no credential for it. `docs/extending/adapters.md`
+    is the contract; `channels.adapters.capabilities(kind)["address"]` is how a caller knows an
+    adapter implements it, and nothing may send one to an adapter that does not.
+
+    **A named destination is one destination, so it is never fanned out.** `notice` stays true
+    because nobody prompted the delivery, and the two facts are separate: *unprompted* is why it may
+    be announced at all, and *this one place* is where it goes. An adapter that copies a notice to
+    every allowed person must not copy one that was aimed.
+
+    `threaded` asks for this delivery to stand in a thread hanging off the message `answering`
+    names, rather than as a plain reply to it, **and it is the name to give that thread** rather
+    than a flag. A thread is a place with a label on it and only this side knows what the run was
+    — a platform that needs one would otherwise have to read the words and invent it, which is the
+    guessing every other field here exists to avoid. For the report of a scheduled run in a shared
+    room: a notice at nine and an answer twenty minutes later are one exchange, and a room where
+    they are two loose messages is a room nobody can follow. Meaningless without `answering`,
+    because a thread has to hang off something, and ignored by a platform on which a reply is
+    already one.
     """
     one = watching.running.get(kind)
     if one is None or one.talking is None:
@@ -843,8 +954,27 @@ def told(agent: str, where: Path, watching: Watching, kind: str, place: str,
         # cost lines is the same number said four times.
         if nth == 0 and cost:
             record["cost"] = cost
-        if answering and nth == 0:
+        # **A thread anchor is not a quote, so it goes on every piece.** `reply_to` alone means
+        # *quote this*, which is worth saying once; beside `threaded` it means *the thread hanging
+        # off this*, and a second piece without it would leave half a report in the room the thread
+        # was opened out of.
+        if answering and (nth == 0 or threaded):
             record["reply_to"] = answering
+        if notice:
+            record["notice"] = True
+        if remark:
+            record["remark"] = True
+        # **Written on every piece, unlike the quote and the cost.** Those two belong to the first
+        # message of an answer; this is *where the answer goes*, and a second piece landing in the
+        # notified channel because only the first carried the destination is the whole failure this
+        # exists to prevent.
+        if to_sender or to_place:
+            record["to"] = {"sender": to_sender} if to_sender else {"place": to_place}
+        if threaded and answering:
+            # Only ever beside a message to hang it off. A thread anchored on nothing is a request
+            # no platform can answer, and sending it would turn an unanchored report — which is
+            # survivable and documented — into a refused one.
+            record["threaded"] = threaded
         one.awaiting[record["id"]] = answering if answering and nth == 0 else ""
         _make_room(one.awaiting)
         if not _said_to(where, one, record):
@@ -854,7 +984,29 @@ def told(agent: str, where: Path, watching: Watching, kind: str, place: str,
         if noting is not None:
             noting.append(record["id"])
     if landed_within > 0:
-        _landed(one, written, landed_within)
+        landed = _landed(one, written, landed_within)
+        # **Counted after the wait, and the line is withheld when the count comes back empty.**
+        # The drain thread is still running: an acknowledgement that arrives between the deadline
+        # passing and this list being taken leaves nothing outstanding, and a line saying `0 of 1`
+        # would be a warning about a delivery that landed.
+        waiting = [each for each in written if one.awaiting.get(each) is not None]
+        if not landed and waiting:
+            # **Silence is not success, and this is the one caller that waited to find out.**
+            # `_landed` already knows nobody answered; throwing that away left the only outcome
+            # with no line at all: a turn whose words were written to a pipe an adapter had
+            # stopped reading delivered nothing, refused nothing, and said nothing, so a person
+            # watching the log saw the turn end and never learned their answer went nowhere.
+            # Not a failure — an adapter is free to acknowledge nothing and stays a whole adapter
+            # — which is why this is what was observed and never what it means.
+            # **Said once and not once per answer.** An adapter that legitimately acknowledges
+            # nothing would otherwise write this line for every turn it ever delivers. `_said_once`
+            # keys on the sentence, so a different count is a different sentence and still lands —
+            # which is what keeps *one of two* from being hidden behind an earlier *one of one*.
+            _said_once(where, watching, kind,
+                       f"channel {kind}: the adapter did not acknowledge {len(waiting)} of "
+                       f"{len(written)} deliveries inside {landed_within:g}s, so whether they "
+                       f"reached the platform is unknown — check that it is still reading what "
+                       f"rundesk sends it")
         if refusals is not None:
             # Taken out as they are read: a refusal answers one question once, and leaving it behind
             # would have it answer the next delivery that happened to reuse the moment in its id.
@@ -865,7 +1017,8 @@ def told(agent: str, where: Path, watching: Watching, kind: str, place: str,
 
 def announced(agent: str, where: Path, watching: Watching, kind: str, place: str,
               pieces: List[str], within: float,
-              refusals: Optional[List[str]] = None) -> Optional[str]:
+              refusals: Optional[List[str]] = None,
+              to_sender: str = "", to_place: str = "") -> Optional[str]:
     """Say something, and hand back the platform's own id for the **first** message of it.
 
     `None` when nobody can say.
@@ -903,6 +1056,11 @@ def announced(agent: str, where: Path, watching: Watching, kind: str, place: str
     see the top of, so the first piece is the one worth quoting, exactly as `told` puts a quote on
     the first piece and no other.
 
+    **`to_sender` and `to_place` are `told`'s own too**, and the id handed back is the id of the
+    message in *that* destination — which is what the report following it has to hang off. See
+    `told`: the two supersede `place`, exactly one of them says anything, and an aimed announcement
+    is never fanned out.
+
     **The wait is `told`'s own**, and that is not a shortcut. `_delivered` writes what the platform
     called a delivery **before** it takes that delivery out of `awaiting`, and `landed_within` is
     exactly a wait for `awaiting` to empty — so by the moment `told` answers, `posted` holds whatever
@@ -914,7 +1072,8 @@ def announced(agent: str, where: Path, watching: Watching, kind: str, place: str
         return None
     written: List[str] = []
     if not told(agent, where, watching, kind, place, pieces, noting=written,
-                landed_within=within, refusals=refusals):
+                landed_within=within, refusals=refusals, notice=True,
+                to_sender=to_sender, to_place=to_place):
         return None
     # One indivisible read of a dict two threads share, which is the only safe operation on it.
     # Nothing was acknowledged, or it was acknowledged with no id: both are `None`, and the caller
@@ -1050,6 +1209,8 @@ def _started(agent: str, where: Path, kind: str, watching: Watching,
         watching.waiting[kind] = time.monotonic()
         return
 
+    supports_work = getattr(answering, "work_supported", None)
+    snapshots = supports_work is not None and supports_work(agent, kind)
     with claiming(agent, kind) as held:
         errors = errors_of(agent, kind)
         errors.parent.mkdir(parents=True, exist_ok=True)
@@ -1077,15 +1238,51 @@ def _started(agent: str, where: Path, kind: str, watching: Watching,
                   talking=talking,
                   listening=None, connected=threading.Event(),
                   since=time.monotonic(), mine=True, saying=threading.Lock(), awaiting={},
-                  posted={}, refused={})
+                  posted={}, refused={},
+                  snapshot_requested=threading.Event() if snapshots else None,
+                  snapshot_forced=threading.Event() if snapshots else None,
+                  snapshot_stopped=threading.Event() if snapshots else None,
+                  snapshot_lock=threading.Lock() if snapshots else None)
+    # Put the record in place before the reader starts. An adapter may say `ready` immediately,
+    # and the reader must be able to clear a prior disconnect hold against the record it represents.
+    watching.running[kind] = one
     listening = threading.Thread(target=_listened, name=f"channel-{kind}",
-                                 args=(agent, where, one, row), daemon=True)
+                                 args=(agent, where, one, row, watching), daemon=True)
+    snapshotting = (threading.Thread(target=_snapshots, name=f"work-{kind}",
+                                    args=(agent, where, one), daemon=True) if snapshots else None)
+    watching.running[kind] = one._replace(listening=listening, snapshotting=snapshotting)
+    if snapshotting is not None:
+        snapshotting.start()
     listening.start()
-    watching.running[kind] = one._replace(listening=listening)
     _note(where, f"channel {kind}: started as pid {talking.pid}")
 
 
-def _listened(agent: str, where: Path, one: Running, row: Dict[str, Any]) -> None:
+def _snapshots(agent: str, where: Path, one: Running) -> None:
+    """Own snapshot sampling away from the reader that must keep draining the other pipe."""
+    snapshot = getattr(one.answering, "snapshot", None)
+    if snapshot is None:
+        return
+    previous = None
+    while not one.snapshot_stopped.is_set():
+        one.snapshot_requested.wait()
+        one.snapshot_requested.clear()
+        if one.snapshot_stopped.is_set():
+            return
+        holding = one.snapshot_lock if one.snapshot_lock is not None else contextlib.nullcontext()
+        with holding:
+            force = one.snapshot_forced.is_set()
+            one.snapshot_forced.clear()
+        try:
+            previous = snapshot(agent, one.kind, one, previous, force)
+        except Exception as why:  # noqa: BLE001 — a surface cannot end its gateway
+            _note(where, f"channel {one.kind}: work snapshot could not be sent ({why})", logs.WARNING)
+            # Preserve a forced ready snapshot across a transient read or write failure.
+            if force:
+                one.snapshot_forced.set()
+
+
+def _listened(agent: str, where: Path, one: Running, row: Dict[str, Any],
+              watching: Watching) -> None:
     """Read everything an adapter says, for as long as it says anything. **Never raises.**
 
     This is the thread the module docstring is about. It cannot fall behind the way the gateway's
@@ -1106,9 +1303,12 @@ def _listened(agent: str, where: Path, one: Running, row: Dict[str, Any]) -> Non
     now, and this half is what answers for every other way a pipe can end.
     """
     kind = one.kind
-    allowed = set()
+    # **Nothing admitted while this cannot be read**, which is what an empty `Admitting` means. A
+    # list that will not parse is a list nobody has decided, and reading it as "everybody" is the one
+    # mistake here that cannot be taken back.
+    admitting = kept.Admitting((), ())
     with contextlib.suppress(Exception):
-        allowed = set(kept.who_may_reach(row))
+        admitting = kept.admitting(row)
     complained = set()
 
     def lost(reason: str) -> None:
@@ -1132,13 +1332,18 @@ def _listened(agent: str, where: Path, one: Running, row: Dict[str, Any]) -> Non
             if isinstance(said, lines.Gap):
                 continue
             with contextlib.suppress(Exception):
-                _heard(agent, where, one, said, allowed)
+                _heard(agent, where, one, said, admitting, watching)
     except Exception as why:                           # noqa: BLE001 — see the module docstring
         with contextlib.suppress(Exception):
             _note(where, f"channel {kind}: this gateway stopped listening to it ({why})", logs.ERROR)
+    finally:
+        if one.snapshot_stopped is not None:
+            one.snapshot_stopped.set()
+            one.snapshot_requested.set()
 
 
-def _heard(agent: str, where: Path, one: Running, line: str, allowed: set) -> None:
+def _heard(agent: str, where: Path, one: Running, line: str, admitting: kept.Admitting,
+           watching: Optional[Watching] = None) -> None:
     """One record an adapter sent. Anything unrecognised is kept quiet rather than refused loudly."""
     kind = one.kind
     said = line.strip()
@@ -1154,13 +1359,31 @@ def _heard(agent: str, where: Path, one: Running, line: str, allowed: set) -> No
 
     saying = record.get("say")
     if saying == "arrived":
-        _arrived(agent, where, one, record, allowed)
+        _arrived(agent, where, one, record, admitting)
     elif saying == "ready":
         if one.connected is not None:
             one.connected.set()
+        if one.snapshot_requested is not None:
+            holding = one.snapshot_lock if one.snapshot_lock is not None else contextlib.nullcontext()
+            with holding:
+                one.snapshot_forced.set()
+                one.snapshot_requested.set()
+        if watching is not None:
+            current = watching.running.get(kind)
+            if current is not None and current.pid == one.pid:
+                watching.running[kind] = current._replace(disconnected_at=None)
         _note(where, f"channel {kind}: connected"
                      + (f" as {record.get('as')}" if record.get("as") else ""))
     elif saying == "gone":
+        if one.connected is not None:
+            one.connected.clear()
+        if watching is not None:
+            current = watching.running.get(kind)
+            if current is not None and current.pid == one.pid:
+                watching.running[kind] = current._replace(
+                    disconnected_at=(current.disconnected_at
+                                     if current.disconnected_at is not None
+                                     else time.monotonic()))
         _note(where, f"channel {kind}: lost the connection ({record.get('why') or 'no reason given'})",
               logs.WARNING)
     elif saying == "note":
@@ -1170,17 +1393,22 @@ def _heard(agent: str, where: Path, one: Running, line: str, allowed: set) -> No
     elif saying == "failed":
         _refused(where, kind, one, record)
     elif saying in ("control", "query", "configure"):
-        _gestured(agent, where, one, record, allowed, saying)
+        _gestured(agent, where, one, record, admitting, saying)
 
 
 def _gestured(agent: str, where: Path, one: Running, record: Dict[str, Any],
-              allowed: set, saying: str) -> None:
+              admitting: kept.Admitting, saying: str) -> None:
     """One gesture somebody made — a control, a question, or a default being changed.
 
     **Refused here for the same reason a message is, and in silence.** The adapter narrows this
     first so that a stranger is not shown a spinner for an answer that will never come, but that is
     to avoid visible work and is never the decision: only this side is trusted, and telling somebody
     they are a stranger confirms the agent is listening (R-CH-23).
+
+    **Admitted by the same rule a message is, and out of the same list** (R-CH-39). A gesture made
+    in a place the channel allows is a gesture from somebody who may reach the agent there; two
+    rules over one list would eventually disagree about the same person, and the one they disagreed
+    about would be the one holding a control.
 
     **A word outside the closed set is nothing this gateway does**, and is dropped rather than
     passed on. A gesture whose name is whatever the caller typed is a command runner with a chat
@@ -1193,7 +1421,7 @@ def _gestured(agent: str, where: Path, one: Running, record: Dict[str, Any],
     """
     kind = one.kind
     who = str(record.get("user") or "")
-    if who not in allowed:
+    if not admitting.admits(who, _where_said(record)):
         return
     if one.steering is None:
         _note(where, f"channel {kind}: {who} asked for something, and nothing here answers a "
@@ -1291,7 +1519,8 @@ def _refused(where: Path, kind: str, one: Running, record: Dict[str, Any]) -> No
     one.awaiting.pop(given, None)
 
 
-def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any], allowed: set) -> None:
+def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any],
+             admitting: kept.Admitting) -> None:
     """One message somebody sent. **Recorded only if they may be answered.**
 
     A stranger's message is never written down, and they are never told anything: replying to say
@@ -1299,12 +1528,19 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any], allo
     Nothing is recorded either, because a record of it is something an agent could later be asked
     to read.
 
+    **Two stable identifiers decide it and nothing else does** (R-CH-39): the id that platform knows
+    the speaker by, and the id it knows the place by. `display` and `where` are words an adapter
+    composed for a person to read — a display name is somewhere a stranger writes whatever they like
+    — so neither reaches this decision, and a channel that allows a place is not opened by anybody
+    who can name it in their own profile.
+
     Then, and only for somebody who may be answered, two things go the other way: whatever they
     attached is taken in, and the message is marked as seen.
     """
     kind = one.kind
     who = str(record.get("user") or "")
-    if who not in allowed:
+    if not admitting.admits(who, _where_said(record)):
+        _received(where, one, record, "refused")
         return
     place = str(record.get("conversation") or "")
     body = str(record.get("text") or "")
@@ -1312,8 +1548,10 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any], allo
     brought = brought if isinstance(brought, list) else []
     external = _a_text(record.get("external_id"))
     if not place:
+        _received(where, one, record, "invalid")
         return
     if not body and not brought:
+        _received(where, one, record, "invalid")
         return
     if brought:
         # **A message that is only a file is still a message.** Requiring text dropped it in total
@@ -1322,6 +1560,7 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any], allo
         if not body and not here:
             _note(where, f"channel {kind}: a message in {place} brought only files that could not "
                          f"be taken in, so there was nothing to record", logs.WARNING)
+            _received(where, one, record, "empty")
             return
         body = _also_attached(body, here)
     # After the attachments, so the two blocks always stand in one order however many arrived — and
@@ -1330,7 +1569,7 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any], allo
     body = _also_replying(body, record.get("reply_to"))
     # Last of the three blocks, because it is the one about the message rather than its contents —
     # what was attached and what was being answered both belong nearer what somebody typed.
-    body = _also_who(body, record.get("display"), record.get("where"))
+    body = _also_who(body, record.get("display"), record.get("where"), record.get("mention"))
     landed = arriving.recorded(agent, kind, place, who, body, external)
     if external and not _joining_one(agent, one, landed):
         # **The mark belongs to the message that starts a turn, and to no other.** Said the moment it
@@ -1339,11 +1578,13 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any], allo
         # adapter that has just restarted no longer knows it put one up.
         _said_to(where, one, {"do": "state", "place": place, "external_id": external,
                               "state": SEEN})
+    _received(where, one, record, "accepted" if landed.fresh else "duplicate")
     if not landed.fresh:
         # The same message arriving twice. It is marked seen again above, because that mark belongs
         # to the message and an adapter that has just restarted no longer knows it put one up — but
         # answering it twice would be two turns for one question.
         return
+    _killed_for_a_test(at(agent, kind), AFTER_RECORD)
     if one.answering is None:
         # Nothing runs a turn here. Said plainly rather than left to look like something went wrong:
         # a gateway that receives and cannot reply has to say which it is.
@@ -1353,6 +1594,73 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any], allo
     # **Handed on, never run here.** This is the thread reading one adapter's output, and a turn
     # takes minutes — see `Answering`.
     one.answering.answer(agent, kind, place, who, body, external, landed)
+
+
+def _armed_for_a_test(channel: Path, point: str) -> bool:
+    """**Test only:** whether `KILL_AT` names `point` and this process may still fire it.
+
+    Armed from the moment the point is named until this process has killed itself: while its marker
+    is missing, and while this process is between making that marker and the kill. A marker found
+    otherwise was left by a process the point already killed, and one this process could not make
+    leaves the point inert; either way the sweep runs normally.
+    """
+    if os.environ.get(KILL_AT, "") != point:
+        return False
+    with _TEST_KILL_LOCK:
+        if (channel, point) in _TEST_KILLING:
+            return True
+        if (channel, point) in _TEST_KILL_INERT:
+            return False
+        return not os.path.lexists(channel / f"test-kill-{point}.fired")
+
+
+def _killed_for_a_test(channel: Path, point: str) -> None:
+    """**Test only:** end this process by SIGKILL at `point`, once, when `KILL_AT` names it.
+
+    The marker `test-kill-<point>.fired` beside the channel's lock is created exclusively first, so
+    a restarted gateway never kills again and a runner can see the point fired. A marker that cannot
+    be made leaves the point inert rather than killing a process nothing will notice ended.
+    """
+    if os.environ.get(KILL_AT, "") != point:
+        return
+    with _TEST_KILL_LOCK:
+        if (channel, point) in _TEST_KILL_INERT:
+            return
+        _TEST_KILLING.add((channel, point))
+        try:
+            os.close(os.open(str(channel / f"test-kill-{point}.fired"),
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except OSError:
+            _TEST_KILLING.discard((channel, point))
+            _TEST_KILL_INERT.add((channel, point))
+            return
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+def _received(where: Path, one: Running, record: Dict[str, Any], outcome: str) -> None:
+    """A receipt acknowledges recording, before any answering thread can run.
+
+    Invalid tokens are ignored rather than clipped: a clipped token could acknowledge another
+    message. Exceptions before this point deliberately earn no receipt, leaving redelivery safe.
+    """
+    receipt = record.get("receipt")
+    if isinstance(receipt, str) and 0 < len(receipt) <= 64:
+        _said_to(where, one, {"do": "received", "receipt": receipt, "outcome": outcome})
+
+
+def _where_said(record: Dict[str, Any]) -> str:
+    """The platform's own id for the place this was said in, or `""` when the adapter said none.
+
+    **`external_place` and never `place`.** The older field carries a word the shipped Discord
+    adapter composes for a reader — `"dm"`, `"room"` — which nothing has ever read and which no
+    platform guarantees to be stable, unique, or even distinct between two rooms. Deciding
+    authorization on it would admit every room at once for any adapter that sent the same word
+    twice, so the stable id has a field of its own and the display word keeps meaning nothing.
+
+    An adapter that reports no place is one whose channels can only be reached by naming a sender,
+    which is what every channel could be reached by before this existed.
+    """
+    return str(record.get("external_place") or "")
 
 
 def _joining_one(agent: str, one: Running, landed: arriving.Landed) -> bool:
@@ -1433,8 +1741,8 @@ def _flattened(said: Any, at_most: int) -> str:
     return " ".join(str(said or "").split())[:at_most]
 
 
-def _also_who(body: str, display: Any, where: Any) -> str:
-    """What somebody typed, and who said it and where (R-CH-21, R-DIS-21).
+def _also_who(body: str, display: Any, where: Any, mention: Any = None) -> str:
+    """What somebody typed, who said it and where, and how to mention them (R-CH-21, R-CH-40).
 
     **An agent that cannot say who it is talking to is an agent writing every answer as though it
     were a private terminal session.** Both fields crossed this seam already and both were read by
@@ -1452,15 +1760,50 @@ def _also_who(body: str, display: Any, where: Any) -> str:
 
     Both are a stranger's text: an account name and a room name are chosen by whoever made them, and
     both are bounded here whatever the adapter did.
+
+    **`mention` is how the speaker is mentioned, and it is handed over for that alone** (R-CH-40).
+    A name is what a brain reads and says; a mention is a platform's own markup around an id, and
+    the two are different facts about one person — an agent that knows only the name cannot mention
+    them, and the build this replaces knew only the name. The adapter composes the handle because
+    the markup is the platform's, and the sentence here tells the brain the one thing it must know
+    about it: it is for mentioning that person and is never said as words. **Never the bare id**,
+    which is the same distinction the owner drew — an id in an answer is a number nobody asked for,
+    and a handle is the person being addressed.
     """
     who = _flattened(display, A_NAME_AT_MOST)
     stood = _flattened(where, A_PLACE_AT_MOST)
-    if not who and not stood:
+    handle = _a_handle(mention)
+    if not who and not stood and not handle:
         return body
-    if not stood:
-        return f"{body}\n\n--\n\nSaid by {who}.".strip()
-    said = f"Said by {who} in {stood}." if who else f"Said in {stood}."
-    return f"{body}\n\n--\n\n{said}".strip()
+    lines = []
+    if who and stood:
+        lines.append(f"Said by {who} in {stood}.")
+    elif who:
+        lines.append(f"Said by {who}.")
+    elif stood:
+        lines.append(f"Said in {stood}.")
+    if handle:
+        lines.append(f"Mention {who or 'them'} as {handle} — a handle only for mentioning them, "
+                     f"never something to say.")
+    return f"{body}\n\n--\n\n{' '.join(lines)}".strip()
+
+
+def _a_handle(said: Any) -> str:
+    """An adapter's mention handle as one token, or `""` where what arrived is not one (R-CH-40).
+
+    **Dropped rather than clipped.** `_flattened` bounds a name by cutting it, which leaves a name
+    somebody can still read; a handle cut short mentions nobody, and one with a space in it is two
+    tokens of which at most one is a handle. So a handle is exactly one token inside the bound or it
+    is nothing — and nothing means the brain is told the name alone, as it always was.
+    """
+    if not isinstance(said, str):
+        # A list or a number would stringify into something with no space in it, and `str(["x"])`
+        # is not a handle for anybody — so the type is asked before the shape is.
+        return ""
+    token = _flattened(said, A_MENTION_AT_MOST + 1)
+    if not token or " " in token or len(token) > A_MENTION_AT_MOST:
+        return ""
+    return token
 
 
 def _also_replying(body: str, said: Any) -> str:
@@ -1526,7 +1869,11 @@ def _reaped(agent: str, where: Path, watching: Watching) -> None:
         if one.mine and one.pid:
             gone = programs.collected(one.pid)
             if not gone.over:
-                _ended_if_nobody_is_reading(agent, where, one, watching)
+                if one.listening is None or not one.listening.is_alive():
+                    _ended_if_nobody_is_reading(agent, where, one, watching)
+                elif _disconnected_long_enough(one):
+                    _ended(agent, where, one, watching, ENDING_WITHIN,
+                           "stayed disconnected; another is started once the hold-off has passed")
                 continue
             _note(where, f"channel {kind}: the adapter stopped"
                          + (f" with code {gone.code}" if gone.code is not None else ""),
@@ -1543,6 +1890,12 @@ def _reaped(agent: str, where: Path, watching: Watching) -> None:
             _note(where, f"channel {kind}: the adapter a previous gateway started is gone",
                   logs.WARNING)
         _let_go(agent, where, one, watching)
+
+
+def _disconnected_long_enough(one: Running) -> bool:
+    """Whether a live adapter has been offline beyond its native reconnect grace period."""
+    return bool(one.mine and one.disconnected_at is not None
+                and time.monotonic() - one.disconnected_at >= DISCONNECTED_AFTER)
 
 
 def _ended_if_nobody_is_reading(agent: str, where: Path, one: Running,
@@ -1659,10 +2012,15 @@ def _said_to(where: Path, one: Running, record: Dict[str, Any]) -> bool:
 
 def _let_go(agent: str, where: Path, one: Running, watching: Watching) -> None:
     """Close what this process holds for an adapter that is over, and hold off the next start."""
+    if one.snapshot_stopped is not None:
+        one.snapshot_stopped.set()
+        one.snapshot_requested.set()
     if one.talking is not None:
         for end in (one.talking.stdout, one.talking.stdin):
             with contextlib.suppress(Exception):
                 end.close()
+    if one.snapshotting is not None:
+        one.snapshotting.join()
     with contextlib.suppress(OSError):
         files.remove_one(record_of(agent, one.kind))
     watching.running.pop(one.kind, None)
@@ -1730,15 +2088,26 @@ def _the_environment(agent: str, kind: str, row: Dict[str, Any]) -> Dict[str, st
     is the only thing that can download an attachment; it is handed somewhere to put one rather than
     left to invent a path, and what it stages there is only ever taken from inside this directory —
     see `files.landed`, which will not take a file from anywhere else.
+
+    **`RUNDESK_ALLOW` carries sender ids and only sender ids, exactly as it always has.** A typed
+    `sender:` entry arrives here bare, so an adapter written before typed entries existed is handed
+    what it has always been handed and narrows exactly as it always did. The places are a variable of
+    their own for the same reason: folding them into one list would hand every existing adapter a
+    string that matches no sender it will ever see, and its own narrowing would then drop a person
+    this side would have admitted — a silent refusal with nothing anywhere to read.
     """
+    admitting = kept.admitting(row)
     built = {
         "RUNDESK_AGENT": agent,
         "RUNDESK_CHANNEL": str(row.get("kind") or ""),
         "RUNDESK_CHANNEL_HOME": str(at(agent, kind)),
         "RUNDESK_SETTINGS": str(row.get("settings") or "{}"),
-        "RUNDESK_ALLOW": ",".join(kept.who_may_reach(row)),
+        "RUNDESK_ALLOW": ",".join(admitting.senders),
+        "RUNDESK_ALLOW_PLACES": ",".join(admitting.places),
     }
     built.update(credentials.handed(agent, _named_secrets(row)))
+    if os.environ.get(KILL_AT):
+        built[KILL_AT] = os.environ[KILL_AT]
     return built
 
 

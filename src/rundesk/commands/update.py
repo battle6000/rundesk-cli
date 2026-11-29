@@ -43,7 +43,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Protocol, Tuple
 from rundesk import __version__
 from rundesk.agents import directory, pages, records
 from rundesk.agents import migration as agent_migration
-from rundesk.commands import failed, skills, the_reason
+from rundesk.commands import failed, skills, teams, the_reason
 from rundesk.commands.gateways import Cycled
 from rundesk.core import config, paths
 from rundesk.exits import FAILED, OK
@@ -57,6 +57,7 @@ from rundesk.utils import archives, locking, programs
 #: The second of the two things in this product that leave the machine, and like the first it is a
 #: value a caller hands in rather than an import a test cannot reach past.
 Fetching = Callable[[str, Path], None]
+Reporting = Callable[[str, bool], None]
 
 FETCH_SECONDS = 60
 
@@ -115,7 +116,8 @@ def cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = Non
                fetching: Optional[Fetching] = None,
                refreshing: Optional[Refreshing] = None,
                building: Optional[Callable[..., programs.Ran]] = None,
-               gateways: Optional[Gateways] = None) -> int:
+               gateways: Optional[Gateways] = None,
+               reporting: Optional[Reporting] = None) -> int:
     """Move to the newest published release, or say it is already up to date.
 
     With no flag it preserves the ordinary update contract. `--continue` is accepted only from one
@@ -124,10 +126,11 @@ def cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = Non
     brings down a catalog of skills, and `gateways` cycles live agents; all are resolved here rather
     than bound in the signature, so the whole command is driven with no network or launchd nearby.
 
-    **The skill catalogs are checked on every run of this, including one that found nothing newer.**
+    **Ordinary and team catalogs are checked on every run, including one that found nothing newer.**
     That is what makes them current daily rather than only when rundesk itself moves: a catalog is
-    somebody else's repository and it changes on its own schedule. It happens last, it cannot change
-    this command's exit code, and `commands.skills.refreshed` says why.
+    somebody else's repository and it changes on its own schedule. They run independently after the
+    application settles, cannot change this command's compatibility exit code, and report their own
+    outcomes. Team reconciliation shares the admission boundary this transaction already owns.
     """
     continuation = None
     if getattr(_args, "continuation", False) is True:
@@ -143,7 +146,8 @@ def cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = Non
             return _failed(f"the update continuation could not be recorded ({why})")
     attempted = attempt_update(
         _args, asking=asking, fetching=fetching, refreshing=refreshing,
-        building=building, gateways=gateways, continuation=continuation)
+        building=building, gateways=gateways, continuation=continuation,
+        reporting=reporting)
     if continuation is not None and not attempted.queued:
         continuations.finished(
             continuation[0], continuation[2], succeeded=attempted.code == OK,
@@ -158,7 +162,8 @@ def attempt_update(_args: argparse.Namespace, asking: Optional[release.Asking] =
                    refreshing: Optional[Refreshing] = None,
                    building: Optional[Callable[..., programs.Ran]] = None,
                    gateways: Optional[Gateways] = None,
-                   continuation: Optional[Tuple[str, int, int]] = None) -> Attempt:
+                   continuation: Optional[Tuple[str, int, int]] = None,
+                   reporting: Optional[Reporting] = None) -> Attempt:
     """Run or durably queue one update, preserving that distinction for coordinators."""
     installed_before_waiting = paths.app().is_dir()
     try:
@@ -181,7 +186,8 @@ def attempt_update(_args: argparse.Namespace, asking: Optional[release.Asking] =
                     failed_to_queue = said.startswith("the update could not")
                     return Attempt(FAILED if failed_to_queue else OK, not failed_to_queue)
                 return Attempt(
-                    _cmd_update(_args, asking, fetching, refreshing, building, gateways), False)
+                    _cmd_update(_args, asking, fetching, refreshing, building, gateways,
+                                reporting), False)
     except locking.Stuck as why:
         return Attempt(_failed(str(why)), False)
 
@@ -190,11 +196,13 @@ def _cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = No
                 fetching: Optional[Fetching] = None,
                 refreshing: Optional[Refreshing] = None,
                 building: Optional[Callable[..., programs.Ran]] = None,
-                gateways: Optional[Gateways] = None) -> int:
+                gateways: Optional[Gateways] = None,
+                reporting: Optional[Reporting] = None) -> int:
     """The update transaction, with its per-install claim already held."""
     line, published, could_ask = release.standing(__version__, asking)
     if not could_ask:
         print(line, file=sys.stderr)
+        _surface("application: could not be checked", reporting, failed=True)
         return FAILED
     print(line)
 
@@ -222,13 +230,16 @@ def _cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = No
         except paths.Refused as why:
             gone_wrong = str(why)
         if gone_wrong:
+            _surface(f"application: failed to settle at {__version__}", reporting, failed=True)
             return _failed(f"this install is on {__version__} and is not settled — {gone_wrong}")
-        _catalogs_checked(refreshing)
+        _surface(f"application: current at {__version__}", reporting)
+        _catalogs_checked(refreshing, gateways, reporting)
         return OK
 
     try:
         root = paths.home()
     except paths.Refused as why:
+        _surface("application: could not resolve this install", reporting, failed=True)
         return _failed(str(why))
 
     holding = tempfile.mkdtemp(prefix="rundesk-update-")
@@ -244,6 +255,7 @@ def _cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = No
         try:
             landed = _brought_down(published, Path(holding), fetching)
         except (OSError, urllib.error.URLError, tarfile.TarError, ValueError) as why:
+            _surface(f"application: {published} could not be fetched", reporting, failed=True)
             return _failed(f"{published} could not be fetched: {why}")
 
         print(f"        installing {published}")
@@ -258,6 +270,7 @@ def _cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = No
                 gone_wrong, were_up = _gateways_stood_down_for_update(
                     root, normalized, cycled, _out_loud)
                 if gone_wrong:
+                    _surface("application: gateway preflight failed", reporting, failed=True)
                     return _failed(gone_wrong)
 
                 # From here on whichever coherent tree remains must restart the gateways. Set
@@ -290,6 +303,7 @@ def _cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = No
                             print(f"update: {published} is installed and when it arrived was not "
                                   f"recorded — {why}", file=sys.stderr)
         except locking.Stuck as why:
+            _surface("application: gateway transition failed", reporting, failed=True)
             return _failed(f"the gateways could not be held offline — {why}")
     finally:
         shutil.rmtree(holding, ignore_errors=True)
@@ -307,6 +321,7 @@ def _cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = No
                     were_up, cycled, normalized, notes, False, _out_loud))
 
     if update_failure:
+        _surface(f"application: failed while installing {published}", reporting, failed=True)
         if installed:
             print(f"update: {update_failure}", file=sys.stderr)
             print("        running it again will carry on from where this stopped", file=sys.stderr)
@@ -316,12 +331,15 @@ def _cmd_update(_args: argparse.Namespace, asking: Optional[release.Asking] = No
             print(f"        {restart_trouble}", file=sys.stderr)
         return FAILED
     if restart_trouble:
+        _surface(f"application: {published} installed but gateway restoration failed",
+                 reporting, failed=True)
         return _failed(restart_trouble)
 
     print(f"rundesk updated to {published}")
     if notes:
         print(f"        what changed: {notes}")
-    _catalogs_checked(refreshing)
+    _surface(f"application: updated to {published}", reporting)
+    _catalogs_checked(refreshing, gateways, reporting)
     return OK
 
 
@@ -423,19 +441,36 @@ def _gateways_restarted_best_effort(names: List[str], gateways: Gateways) -> Non
             gateways.up(name)
 
 
-def _catalogs_checked(refreshing: Optional[Refreshing]) -> None:
-    """Bring the skill catalogs up to date and say what could not be, changing no exit code.
+def _catalogs_checked(refreshing: Optional[Refreshing], gateways: Optional[Gateways],
+                      reporting: Optional[Reporting]) -> None:
+    """Reconcile ordinary and team catalogs and report each surface independently.
 
-    Deliberately returns nothing. What this command reports is whether *it* worked, and by the time
-    this runs it has: the release landed, the data was carried, and the command answers. A catalog
-    repository that has been deleted is a true thing to say and a false reason to tell a script the
-    update failed.
+    Deliberately returns nothing. The application result owns this command's compatibility exit
+    code, while every catalog failure remains explicit and cannot be collapsed into a blanket
+    current result. One catalog surface never prevents the other from settling.
     """
-    for line in skills.refreshed(refreshing):
+    ordinary_failures = skills.refreshed(refreshing)
+    _surface("ordinary catalogs: checked" if not ordinary_failures else
+             "ordinary catalogs: completed with failures", reporting,
+             failed=bool(ordinary_failures))
+    for line in ordinary_failures:
+        print(f"        {line}", file=sys.stderr)
+    team_failures = teams.refreshed(refreshing, gateways, _out_loud)
+    _surface("team catalogs: checked" if not team_failures else
+             "team catalogs: completed with failures", reporting,
+             failed=bool(team_failures))
+    for line in team_failures:
         print(f"        {line}", file=sys.stderr)
 
 
-def settle(gateways: Optional[Gateways] = None) -> int:
+def _surface(said: str, reporting: Optional[Reporting], *, failed: bool = False) -> None:
+    """Print and optionally record one update surface outcome."""
+    print(f"        {said}", file=sys.stderr if failed else sys.stdout)
+    if reporting is not None:
+        reporting(said, failed)
+
+
+def settle(gateways: Optional[Gateways] = None, refreshing: Optional[Refreshing] = None) -> int:
     """Make this install match the release now sitting in `app/`, agents and all.
 
     Self-determining rather than told which case it is: an install with no configuration file has
@@ -473,6 +508,7 @@ def settle(gateways: Optional[Gateways] = None) -> int:
     somehow got here without saying ends loudly rather than booting out the owner's own jobs.
     """
     fresh = not config.where(paths.data()).exists()
+    kept = ""
     try:
         # Inside the guard, not before it. Laying the directories down is filesystem work like
         # everything below it — a stray *file* where a directory belongs raises, and outside the
@@ -501,13 +537,24 @@ def settle(gateways: Optional[Gateways] = None) -> int:
         # in; one it already has is never touched, whatever it now says — see `agents.pages`. This
         # is what reaches an agent made by a release that shipped no pages at all, and a home
         # somebody deleted a file out of.
-        pages.everybody_has_theirs(
-            directory.known(), directory.home, _out_loud,
-            lambda name: str(records.read(directory.records(name))["role"]))
+        pages.everybody_has_theirs(directory.known(), directory.home, _out_loud)
+        # **Here, because the catalog sweep after an update is the replaced release's code.** Only
+        # this release knows which catalog it depends on and which skills it stopped shipping, so it
+        # places those itself; a fresh install gets them from the sweep `install` runs next. A
+        # catalog that cannot be reached is said and never fails the settle.
+        if not fresh:
+            for line in skills.required_settled(refreshing):
+                print(f"        {line}")
         from rundesk.commands import automatic_updates
         scheduled = automatic_updates.reconcile()
         if scheduled.how == job.CANNOT_TELL:
             return _failed(f"automatic update scheduling could not be reconciled — {scheduled.why}")
+        # **Last, and only once everything above has succeeded.** The copy taken before carrying
+        # is the way back from every line between there and here, so it is let go of by retention
+        # only when nothing needs it any more — a failed settle returns above with every copy in
+        # place, and the one it names is still there to restore.
+        if kept:
+            _retention_applied()
     except (CouldNotKeep, config.Unreadable, config.Stuck, migration.Broken, OSError) as why:
         # Every write below `settle` goes through the configuration, including the stamp each
         # migration step lands with, so all of these are caught in one place rather than at each
@@ -664,6 +711,31 @@ def _said(gone_wrong: Dict[str, str]) -> str:
     an owner has to look at, and each of these sentences already begins with the agent's own name.
     """
     return "; ".join(gone_wrong[name] for name in sorted(gone_wrong))
+
+
+def _retention_applied() -> None:
+    """Let go of the oldest copies past `backup_retention`, now that the update has landed.
+
+    **The copy a settle takes is a copy like any other, and it counted against nothing** (R-BKP-5).
+    `backups save` prunes after it saves; the pre-migration copy was saved by `_kept_before_carrying`
+    and pruned by nobody, so an install configured to keep seven held fifty — one per update that
+    had a step to carry — and the setting that promised a bound was a bound on the manual path
+    alone. Applied here, after the whole settle succeeded, so the newest copy is the one just taken
+    and the rollback boundary is never pruned from under a settle still in flight (R-BKP-6).
+
+    **Never a failure of the update.** The update landed; what did not happen is housekeeping, and
+    a refusal — a copy that could not be checked, a retention nobody can read — is said in the
+    settle's own output, where `backups save` would have said it too, and changes nothing else.
+    """
+    data = paths.data()
+    try:
+        keeping = int(config.read(data)["backup_retention"])
+        stuck = backups.prune(keeping, saying=_out_loud)
+    except (config.Unreadable, backups.Refused, TypeError, ValueError, OSError) as why:
+        _out_loud(f"the copy was kept and nothing was let go — {why}")
+        return
+    for one in stuck:
+        _out_loud(f"{one} is past the {keeping} copies you keep and would not be removed")
 
 
 def _kept_before_carrying() -> str:

@@ -28,7 +28,7 @@ from unittest import mock
 
 import support
 from rundesk import __version__
-from rundesk.agents import directory
+from rundesk.agents import directory, records
 from rundesk.agents import migration as agent_migration
 from rundesk.commands import update as the_update
 from rundesk.core import config, paths
@@ -338,6 +338,51 @@ class AnUpdateThatDoesNotLand(Updating):
         self.assertEqual(1, len(backups.kept(paths.backups())),
                          "no copy was taken before carrying")
 
+    def test_retention_is_applied_once_the_update_has_landed(self):
+        """R-BKP-5. The copy a settle takes counted against nothing: an install keeping seven held
+        fifty, one per update with a step to carry, because only `backups save` ever pruned."""
+        from datetime import datetime, timezone
+        config.stated("backup_enabled", True, paths.data())
+        config.stated("backup_retention", 1, paths.data())
+        at = paths.backups()
+        older = backups.save(paths.data(), at, when=datetime(2020, 1, 1, tzinfo=timezone.utc))
+        code, out, _ = self.update(archive=self.an_archive(steps={"0001_first": A_STEP}))
+        self.assertEqual(OK, code)
+        self.assertIn("kept", out)
+        self.assertIn(f"let go of {older}", out)
+        remaining = backups.kept(at)
+        self.assertEqual(1, len(remaining), remaining)
+        self.assertNotIn(older, remaining, "the copy past retention was kept")
+
+    def test_a_failed_settle_lets_go_of_no_copy(self):
+        """R-BKP-6. The copy named in the failure is the way back, and so is every older one."""
+        from datetime import datetime, timezone
+        config.stated("backup_enabled", True, paths.data())
+        config.stated("backup_retention", 1, paths.data())
+        at = paths.backups()
+        older = backups.save(paths.data(), at, when=datetime(2020, 1, 1, tzinfo=timezone.utc))
+        code, out, err = self.update(
+            archive=self.an_archive(steps={"0001_first": support.A_STEP_THAT_FAILS}))
+        self.assertEqual(FAILED, code)
+        self.assertIn("as it was before this is the copy", err)
+        self.assertEqual(2, len(backups.kept(at)), "a failed settle pruned a copy")
+        self.assertIn(older, backups.kept(at))
+        self.assertNotIn("let go of", out + err)
+
+    def test_an_update_that_took_no_copy_prunes_nothing(self):
+        # Retention is housekeeping after a copy, never a side effect of updating: an owner who
+        # keeps copies by hand is not surprised by an update thinning them.
+        from datetime import datetime, timezone
+        config.stated("backup_enabled", True, paths.data())
+        config.stated("backup_retention", 1, paths.data())
+        at = paths.backups()
+        for year in (2020, 2021):
+            backups.save(paths.data(), at, when=datetime(year, 1, 1, tzinfo=timezone.utc))
+        code, out, _ = self.update(archive=self.an_archive())
+        self.assertEqual(OK, code)
+        self.assertEqual(2, len(backups.kept(at)))
+        self.assertNotIn("let go of", out)
+
     def test_no_copy_is_taken_when_the_owner_keeps_none(self):
         # An owner who turned copies off should not be surprised by one appearing.
         config.stated("backup_enabled", False, paths.data())
@@ -506,6 +551,17 @@ class CarryingTheAgentsForward(Updating):
         self.assertIsNotNone(grants.holding("alpha", library.REQUIRED_SKILL),
                              "the update did not give alpha the skill every agent holds")
 
+    def test_an_older_agents_delegation_grant_is_reconciled_from_its_scope(self):
+        self.an_agent("domain")
+        self.an_agent("specialist")
+        records.stated(directory.records("specialist"), {"delegates_to": "[]"})
+
+        code, _out, err = self.update(archive=self.an_archive())
+
+        self.assertEqual(OK, code, err)
+        self.assertIsNotNone(grants.holding("domain", library.DELEGATING_SKILL))
+        self.assertIsNone(grants.holding("specialist", library.DELEGATING_SKILL))
+
     def test_an_agent_made_before_the_task_area_is_given_it_by_an_update(self):
         self.an_agent("alpha")
         shutil.rmtree(directory.home("alpha") / "tasks")
@@ -515,6 +571,16 @@ class CarryingTheAgentsForward(Updating):
         self.assertEqual(OK, code, err)
         self.assertTrue((directory.home("alpha") / "tasks" / "README.md").is_file(),
                         "the update did not give alpha the active task area")
+
+    def test_an_update_does_not_recreate_an_absent_agent_memory_page(self):
+        self.an_agent("alpha")
+        memory = directory.home("alpha") / "MEMORY.md"
+        memory.unlink()
+
+        code, _out, err = self.update(archive=self.an_archive())
+
+        self.assertEqual(OK, code, err)
+        self.assertFalse(memory.exists(), "the update recreated memory its owner had removed")
 
     def test_how_far_each_agent_got_is_recorded_in_its_own_records(self):
         self.an_agent("alpha")
@@ -833,7 +899,7 @@ class TheGatewaySeam(support.Isolated):
         self.steps = self.home / "agent-steps"
         self.steps.mkdir(parents=True, exist_ok=True)
         shutil.copy2(agent_migration.STEPS / "0001_the_records_an_agent_keeps.py", self.steps)
-        # Fresh creation records the selected operating role, so its schema step is part of the
+        # The historical role step remains part of the immutable schema, so it is part of the
         # smallest real agent shape this seam needs before adding its synthetic waiting step.
         shutil.copy2(agent_migration.STEPS / "0009_every_agent_has_an_operating_role.py", self.steps)
         self.said: List[str] = []
