@@ -6,6 +6,7 @@ Outbound files are verified and snapshotted before they are journalled, then sta
 """
 
 import argparse
+import base64
 import collections
 import contextlib
 import errno
@@ -14,10 +15,13 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import re
 import selectors
 import shutil
 import signal
+import socket
+import ssl
 import stat
 import sys
 import tempfile
@@ -38,6 +42,15 @@ MOST_BYTES = 32 * 1024 * 1024
 MOST_FILES = 10
 #: A staged upload may be named for thirty minutes; restage well before that.
 UPLOAD_FRESH = 20 * 60
+#: The wake socket speaks Pusher protocol 7, as Max's Reverb does.
+WAKE_PROTOCOL = 7
+#: While the wake socket is subscribed, an idle inbox poll is only a backstop for a missed wake.
+WAKE_BACKSTOP = 15
+#: Reconnect waits double from one second, jittered, and never exceed a minute.
+WAKE_MOST_WAIT = 60
+#: A wake socket message is a few dozen bytes; anything near this is not one.
+WAKE_MOST_MESSAGE = 64 * 1024
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 SEARCH_BUDGET = 50
 FETCH_BUDGET = 280
 #: Journal fields that are this machine's business and never cross to Max.
@@ -461,6 +474,11 @@ class Core:
         #: The highest sequence Max has shown it applied; only snapshots at or below it may go.
         self.confirmed = applied
         self.active_poll, self.idle_poll = active_poll, idle_poll
+        self.backstop_poll = WAKE_BACKSTOP
+        #: Set while the wake socket is subscribed; cleared the moment it is not.
+        self.subscribed = threading.Event()
+        #: Rung by a wake. Rings while a poll is in flight coalesce into one more poll.
+        self.bell = threading.Event()
         self.stopped = threading.Event()
         self.changed = threading.Event()
         self.lock = threading.Lock()
@@ -778,9 +796,35 @@ class Core:
             except (KeyError, TypeError) as why:
                 self.fail(1, "Invalid Max posting protocol (%s)" % type(why).__name__)
 
+    def quiet(self) -> float:
+        """The wait after an idle poll: the short idle pace, or the backstop while a wake can come."""
+        return self.backstop_poll if self.subscribed.is_set() else self.idle_poll
+
+    def ring(self) -> None:
+        self.bell.set()
+
+    def rest(self, delay: float) -> None:
+        """Wait out one poll delay; a wake ends it early.
+
+        Without a subscribed wake socket this is the stop event's own wait, exactly as before wakes.
+        """
+        if not self.subscribed.is_set():
+            self.stopped.wait(delay)
+            return
+        until = time.monotonic() + delay
+        while not self.stopped.is_set():
+            left = until - time.monotonic()
+            if self.bell.wait(min(0.2, max(0.0, left))):
+                self.bell.clear()
+                return
+            if left <= 0:
+                return
+
     def poll(self) -> None:
         while not self.stopped.is_set():
             delay = self.active_poll
+            # Max's own Retry-After and a paused binding are waited out whatever rings.
+            told = False
             try:
                 status, body, headers = self.client.request("GET", "inbox")
                 if status in {401, 410}:
@@ -791,11 +835,12 @@ class Core:
                         self.ready = True
                     fresh = self.inbox(body) if status == 200 else False
                     with self.lock:
-                        delay = self.active_poll if fresh or self.open_work or self.pending else self.idle_poll
+                        busy = fresh or self.open_work or self.pending
+                    delay = self.active_poll if busy else self.quiet()
                 elif status == 503 or status >= 500 or status == 429:
-                    delay = retry_after(headers)
+                    delay, told = retry_after(headers), True
                 elif paused(status, body):
-                    delay = self.idle_poll
+                    delay, told = self.idle_poll, True
                 else:
                     self.fail(1, "Max refused inbox (HTTP %d)" % status)
             except Superseded as why:
@@ -804,7 +849,10 @@ class Core:
                 self.note("Max polling deferred (%s)" % type(why).__name__)
             except (KeyError, TypeError) as why:
                 self.fail(1, "Invalid Max inbox protocol (%s)" % type(why).__name__)
-            self.stopped.wait(delay)
+            if told:
+                self.stopped.wait(delay)
+            else:
+                self.rest(delay)
 
     def inbox(self, body: Dict[str, Any]) -> bool:
         fresh = False
@@ -902,6 +950,254 @@ def bring(client: Client, files: List[Any], folder: Path, route: Callable[[int],
     return landed
 
 
+class WakeOff(Exception):
+    """Max will not ring this binding: the adapter polls only and stops asking."""
+
+
+def a_wake(said: Any, base: str) -> Optional[Dict[str, str]]:
+    """The wake socket `check` described, with its auth as a channel route, or None when there is
+    none this adapter can use. Its absence only means polling at the idle pace."""
+    if not isinstance(said, dict):
+        return None
+    found = {key: said.get(key) for key in ("path", "channel", "auth", "event")}
+    if not all(isinstance(value, str) and value for value in found.values()):
+        return None
+    home = urllib.parse.urlsplit(base).path.rstrip("/") + "/"
+    if (not found["path"].startswith("/") or re.search(r"[?#\s]", found["path"])
+            or not found["channel"].startswith("private-")
+            or not found["auth"].startswith(home) or re.search(r"[?#\s]", found["auth"])):
+        return None
+    return dict(found, auth=found["auth"][len(home):])
+
+
+def wake_wait(attempt: int, chance: float) -> float:
+    """The wait before reconnect `attempt` (0 first): doubling from one second, jittered between
+    half and all of it, and never above WAKE_MOST_WAIT."""
+    return min(WAKE_MOST_WAIT, 2.0 ** min(attempt, 16)) * (0.5 + 0.5 * chance)
+
+
+class Socket:
+    """A minimal RFC 6455 client for the wake: text messages in and out, pings answered.
+
+    Frames are taken from the buffer only once whole, so a read timeout never loses part of one.
+    """
+
+    def __init__(self, url: str, timeout: float = 10) -> None:
+        split = urllib.parse.urlsplit(url)
+        port = split.port or (443 if split.scheme == "wss" else 80)
+        raw = socket.create_connection((split.hostname, port), timeout=timeout)
+        try:
+            if split.scheme == "wss":
+                raw = ssl.create_default_context().wrap_socket(raw, server_hostname=split.hostname)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            target = split.path + ("?" + split.query if split.query else "")
+            raw.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                         % (target, split.netloc, key)).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = raw.recv(4096)
+                if not chunk or len(head) > 16384:
+                    raise OSError("the wake socket handshake ended early")
+                head += chunk
+            head, self.left = head.split(b"\r\n\r\n", 1)
+            lines = head.decode("latin-1").split("\r\n")
+            status = lines[0].split()
+            if len(status) < 2 or status[1] != "101":
+                raise OSError("Max refused the wake socket (%s)" % " ".join(status[1:2]))
+            headers = {name.strip().lower(): value.strip()
+                       for name, _, value in (line.partition(":") for line in lines[1:])}
+            accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode("ascii")).digest())
+            if headers.get("sec-websocket-accept") != accept.decode("ascii"):
+                raise OSError("the wake socket handshake was not accepted")
+            raw.settimeout(0.5)
+        except BaseException:
+            raw.close()
+            raise
+        self.raw = raw
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.raw.close()
+
+    def send(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+        else:
+            head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+        self.raw.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def say(self, event: Dict[str, Any]) -> None:
+        self.send(1, json.dumps(event).encode("utf-8"))
+
+    def whole(self) -> Optional[Tuple[bool, int, bytes]]:
+        b = self.left
+        if len(b) < 2:
+            return None
+        at, length = 2, b[1] & 0x7F
+        if b[1] & 0x80:
+            raise ValueError("a server's websocket frame is never masked")
+        if length == 126:
+            if len(b) < 4:
+                return None
+            at, length = 4, int.from_bytes(b[2:4], "big")
+        elif length == 127:
+            if len(b) < 10:
+                return None
+            at, length = 10, int.from_bytes(b[2:10], "big")
+        if length > WAKE_MOST_MESSAGE:
+            raise ValueError("the wake socket sent more than a wake")
+        if len(b) < at + length:
+            return None
+        self.left = b[at + length:]
+        return bool(b[0] & 0x80), b[0] & 0x0F, b[at:at + length]
+
+    def frame(self) -> Tuple[bool, int, bytes]:
+        while True:
+            got = self.whole()
+            if got is not None:
+                return got
+            chunk = self.raw.recv(65536)
+            if not chunk:
+                raise EOFError("the wake socket closed")
+            self.left += chunk
+
+    def message(self) -> str:
+        """The next text message. Raises socket.timeout while none has arrived."""
+        parts: List[bytes] = []
+        while True:
+            last, opcode, payload = self.frame()
+            if opcode == 9:
+                self.send(10, payload)
+            elif opcode == 8:
+                with contextlib.suppress(OSError):
+                    self.send(8, payload[:2])
+                raise EOFError("the wake socket closed")
+            elif opcode in {0, 1}:
+                parts.append(payload)
+                if sum(len(part) for part in parts) > WAKE_MOST_MESSAGE:
+                    raise ValueError("the wake socket sent more than a wake")
+                if last:
+                    return b"".join(parts).decode("utf-8")
+            elif opcode != 10:
+                raise ValueError("the wake socket sent a frame of kind %d" % opcode)
+
+
+class Wake:
+    """The doorbell: one socket per binding that only ever tells the core to poll its inbox now.
+
+    Nothing a wake carries is read. The inbox stays the only source of messages, so a missed or
+    repeated wake costs time and never correctness. A socket problem never stops polling.
+    """
+
+    def __init__(self, core: "Core", said: Dict[str, str],
+                 chance: Optional[Callable[[], float]] = None) -> None:
+        self.core, self.said, self.chance = core, said, chance
+        #: Seconds of silence before a ping; Max's activity_timeout lowers it.
+        self.silence = 120.0
+
+    def url(self) -> str:
+        split = urllib.parse.urlsplit(self.core.client.base)
+        query = urllib.parse.urlencode({"protocol": WAKE_PROTOCOL, "client": "rundesk-max",
+                                        "version": "1", "flash": "false"})
+        return urllib.parse.urlunsplit(("wss" if split.scheme == "https" else "ws", split.netloc,
+                                        self.said["path"], query, ""))
+
+    def run(self) -> None:
+        chance = random.random if self.chance is None else self.chance
+        attempt = 0
+        while not self.core.stopped.is_set():
+            try:
+                if self.session():
+                    attempt = 0
+            except WakeOff as why:
+                self.core.note("Max wake-up is off for this binding (%s); polling only" % why)
+                return
+            except (OSError, EOFError, ValueError, KeyError, TypeError,
+                    http.client.HTTPException) as why:
+                if attempt == 0:
+                    self.core.note("Max wake socket unavailable (%s); polling every %g s"
+                                   % (type(why).__name__, self.core.idle_poll))
+            finally:
+                if self.core.subscribed.is_set():
+                    self.core.subscribed.clear()
+                    # A poll resting out the backstop returns to the idle pace at once.
+                    self.core.ring()
+            if self.core.stopped.wait(wake_wait(attempt, chance())):
+                return
+            attempt += 1
+
+    def heard(self, sock: Socket, within: float) -> Optional[Dict[str, Any]]:
+        """The next Pusher event, or None after `within` seconds of silence."""
+        until = time.monotonic() + within
+        while not self.core.stopped.is_set():
+            try:
+                event = json.loads(sock.message())
+            except socket.timeout:
+                if time.monotonic() >= until:
+                    return None
+                continue
+            if not isinstance(event, dict):
+                raise ValueError("the wake socket sent something other than an event")
+            return event
+        raise EOFError("stopping")
+
+    def session(self) -> bool:
+        """One socket's life. True when it had subscribed before it ended."""
+        sock = Socket(self.url())
+        subscribed = False
+        try:
+            hello = self.heard(sock, 10)
+            if hello is None or hello.get("event") != "pusher:connection_established":
+                raise ValueError("the wake socket did not greet")
+            greeting = hello.get("data")
+            greeting = json.loads(greeting) if isinstance(greeting, str) else greeting
+            socket_id = greeting["socket_id"]
+            activity = greeting.get("activity_timeout")
+            silence = (min(self.silence, float(activity))
+                       if type(activity) in {int, float} and activity > 0 else self.silence)
+            channel = self.said["channel"]
+            status, body, _headers = self.core.client.request(
+                "POST", self.said["auth"], {"socket_id": socket_id, "channel_name": channel})
+            if status in {401, 404, 410}:
+                raise WakeOff("HTTP %d" % status)
+            if status != 200 or not isinstance(body.get("auth"), str):
+                raise ValueError("Max refused the wake subscription (HTTP %d)" % status)
+            sock.say({"event": "pusher:subscribe", "data": {"channel": channel, "auth": body["auth"]}})
+            pinged = False
+            while True:
+                event = self.heard(sock, silence if subscribed else 10)
+                if event is None:
+                    if pinged or not subscribed:
+                        raise OSError("the wake socket went quiet")
+                    sock.say({"event": "pusher:ping", "data": {}})
+                    pinged = True
+                    continue
+                pinged = False
+                name = event.get("event")
+                if name == "pusher:ping":
+                    sock.say({"event": "pusher:pong", "data": {}})
+                elif name in {"pusher:error", "pusher_internal:subscription_error",
+                              "pusher:subscription_error"}:
+                    raise ValueError("the wake socket refused the subscription")
+                elif event.get("channel") != channel:
+                    continue
+                elif name == "pusher_internal:subscription_succeeded":
+                    subscribed = True
+                    self.core.subscribed.set()
+                    # Anything queued while the socket was down is read now.
+                    self.core.ring()
+                elif name == self.said["event"] and subscribed:
+                    self.core.ring()
+        finally:
+            sock.close()
+
+
 def serve(client: Client, home: Path, emit: Callable[[Dict[str, Any]], None]) -> int:
     status, checked, _headers = client.request("GET", "check")
     if status in {401, 410}:
@@ -912,9 +1208,13 @@ def serve(client: Client, home: Path, emit: Callable[[Dict[str, Any]], None]) ->
                       lambda text: emit({"say": "note", "level": "warning", "text": text}))
     core = Core(client, journal, checked["applied_seq"], emit)
     threads = [threading.Thread(target=core.post), threading.Thread(target=core.poll)]
+    wake = a_wake(checked.get("wake"), client.base)
     try:
         for thread in threads:
             thread.start()
+        if wake is not None:
+            # It holds nothing durable, so it is not waited for when the adapter stops.
+            threading.Thread(target=Wake(core, wake).run, daemon=True).start()
         # Raw reads avoid TextIOWrapper buffering a second line while select waits on an empty fd.
         pending = b""
         with selectors.DefaultSelector() as selector:
