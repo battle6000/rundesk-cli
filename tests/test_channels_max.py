@@ -1253,6 +1253,8 @@ class AWakeSocket(Scripted):
         self.subscribes = True
         self.pongs = True
         self.drop_after_subscribe = False
+        #: When set to an event, Max holds each subscription acknowledgement until it is set.
+        self.acknowledge = None
         self.served = threading.Event()
         self.addCleanup(self.served.set)
         self.said_wake = {"path": "/channel/wake/app/synthetic-key", "channel": self.CHANNEL,
@@ -1299,6 +1301,8 @@ class AWakeSocket(Scripted):
                 peer.send({"event": "pusher:pong", "data": {}})
             if (said.get("event") == "pusher:subscribe" and self.subscribes
                     and said["data"] == {"channel": self.CHANNEL, "auth": self.SIGNED}):
+                if self.acknowledge is not None:
+                    self.acknowledge.wait(5)
                 peer.send({"event": "pusher_internal:subscription_succeeded",
                            "channel": self.CHANNEL, "data": "{}"})
                 if self.drop_after_subscribe:
@@ -1596,13 +1600,29 @@ class AWakeSocket(Scripted):
         self.assertEqual("wake/auth", self.max.a_wake(self.said_wake, endpoint)["auth"])
 
     def test_a_socket_that_subscribes_during_a_rest_cuts_it_short(self):
-        # Review R2-1: the loop began its rest before any socket subscribed, as serve starts it.
-        self.start("poll")
-        self.until(lambda: self.polls() >= 1)
-        self.assertFalse(self.core.subscribed.is_set())
+        # Review R2-1: the loop begins its rest before any socket subscribed, as serve starts it.
+        # Max holds the acknowledgement until the poll thread is inside that rest's wait, whichever
+        # event it waits on, so the subscription always lands in a rest that began unsubscribed.
+        poller = threading.Thread(target=self.core.poll)
+        resting = threading.Event()
+        unsubscribed = []
+        for event in (self.core.stopped, self.core.bell):
+            def wait(timeout=None, waits=event.wait):
+                if threading.current_thread() is poller and not resting.is_set():
+                    unsubscribed.append(not self.core.subscribed.is_set())
+                    resting.set()
+                return waits(timeout)
+
+            patched = mock.patch.object(event, "wait", side_effect=wait)
+            patched.start()
+            self.addCleanup(patched.stop)
+        self.acknowledge = resting
+        self.threads.append(poller)
+        poller.start()
         self.threads.append(threading.Thread(target=self.wake.run))
         self.threads[-1].start()
         self.until(self.core.subscribed.is_set)
+        self.assertEqual([True], unsubscribed)
         subscribed = time.monotonic()
         # Subscribing rings once, so the 30 s rest that began unsubscribed ends now.
         self.until(lambda: self.polls() >= 2)
