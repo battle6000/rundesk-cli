@@ -133,7 +133,7 @@ loopback HTTP for isolated tests. Redirects are refused so the bearer secret sta
 The allow list uses Max's `m<member-id>` sender ids; Rundesk still decides admission.
 
 Inbox reads are short polls, with one outstanding request: three seconds after a completed active
-or fresh poll, fifteen seconds when idle. A bodyless `204` is a successful heartbeat. Posting and
+or fresh poll, two seconds when idle. A bodyless `204` is a successful heartbeat. Posting and
 stdin draining run independently, so a delayed post cannot block a steering message or Stop.
 Work has no timer that ends it. Retryable posting failures keep the same journal record and earn
 no delivery acknowledgement. A `403` marked `"binding": "inactive"` refuses the whole binding

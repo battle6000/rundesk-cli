@@ -252,9 +252,11 @@ class ScriptedCore(Scripted):
         self.assertTrue(all(c[2] == "Bearer synthetic-secret" for c in self.calls))
         self.assertFalse(any("wait" in c[0] for c in self.calls))
 
-    def test_default_poll_delays_are_three_active_fifteen_idle(self):
-        self.assertEqual((3, 15), (self.max.Core(self.client, self.journal, 0, self.said.append).active_poll,
-                                  self.max.Core(self.client, self.journal, 0, self.said.append).idle_poll))
+    def test_default_poll_delays_are_three_active_two_idle(self):
+        # r10 Part 1: a message sent after a quiet pause waits at most two seconds to be picked up,
+        # and work in progress is never polled more slowly than every three seconds.
+        shipped = self.max.Core(self.client, self.journal, 0, self.said.append)
+        self.assertEqual((3, 2), (shipped.active_poll, shipped.idle_poll))
         waits = []
 
         def wait(delay):
@@ -269,10 +271,10 @@ class ScriptedCore(Scripted):
             return (200, {"commands": [{"say": "query", "query": "status", "user": "m1"}]}, {}) if count[0] == 1 else self.reply(route, body)
 
         self.script = reply
-        self.core.active_poll, self.core.idle_poll = 3, 15
+        self.core.active_poll, self.core.idle_poll = shipped.active_poll, shipped.idle_poll
         with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
             self.core.poll()
-        self.assertEqual([3, 15], waits)
+        self.assertEqual([3, 2], waits)
 
     def test_open_work_keeps_active_polling_across_idle_heartbeats(self):
         self.core.accept({"do": "state", "state": "working", "work": "g:1", "place": "t1"})
@@ -283,7 +285,7 @@ class ScriptedCore(Scripted):
             if len(waits) == 3:
                 self.core.stopped.set()
 
-        self.core.active_poll, self.core.idle_poll = 3, 15
+        self.core.active_poll, self.core.idle_poll = 3, 2
         with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
             self.core.poll()
         self.assertEqual([3, 3, 3], waits)
@@ -311,13 +313,13 @@ class ScriptedCore(Scripted):
                 self.core.stopped.set()
             return False
 
-        self.core.active_poll, self.core.idle_poll = 3, 15
+        self.core.active_poll, self.core.idle_poll = 3, 2
         with mock.patch.object(self.core.stopped, "wait", side_effect=wait):
             self.core.poll()
         open_waits = waits[:ended_at[0]]
         self.assertEqual({3}, set(open_waits))
         self.assertGreaterEqual(sum(open_waits), 16 * 60)
-        self.assertEqual(15, waits[-1])
+        self.assertEqual(2, waits[-1])
         self.assertEqual(set(), self.core.open_work)
         self.assertEqual(len(waits), len([c for c in self.calls if c[0] == "inbox"]))
         self.assertFalse(any("wait" in query for query in self.queries))
@@ -343,7 +345,7 @@ class ScriptedCore(Scripted):
             return self.reply(route, body)
 
         self.script = reply
-        self.core.active_poll, self.core.idle_poll = 3, 15
+        self.core.active_poll, self.core.idle_poll = 3, 2
         self.core.inbox({"runs": [{"run": 1, "attempt": 1, "conversation": "t1",
                                    "user": "m1", "text": "work"}]})
         self.core.accept({"do": "received", "receipt": "1.1", "outcome": "accepted"})

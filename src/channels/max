@@ -441,7 +441,7 @@ def retry_after(headers: Dict[str, str]) -> float:
 class Core:
     def __init__(self, client: Client, journal: Journal, applied: int,
                  emit: Callable[[Dict[str, Any]], None], active_poll: float = 3,
-                 idle_poll: float = 15, allowed: Optional[List[str]] = None) -> None:
+                 idle_poll: float = 2, allowed: Optional[List[str]] = None) -> None:
         self.client, self.journal, self.emit = client, journal, emit
         # The journal stands inside the channel home, which is where every staged file belongs.
         self.home = journal.at.parent
