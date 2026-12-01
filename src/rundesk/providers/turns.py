@@ -53,9 +53,12 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from rundesk.agents import directory, records
@@ -887,37 +890,47 @@ def _held(request: Request, held: int, watching, saying,
         })
         raw = adapters.raw_of(agent, request.conversation)
         began_at = _how_big(raw)
-        told = environment.for_turn(
-            agent=agent, home=directory.home(agent),
-            provider_home=adapters.home(agent, provider_name),
-            skills=grants.where(agent), turn=turn, access_mode=request.access_mode,
-            raw=raw, model=effective_model, resume=resume,
-            settings=settings, answering=request.answering,
-            preface=prompt.text, owners=environment.owners_own(),
-            provider_alias=provider_alias, provider_account_home=account_home)
-        # **A turn nobody passed words to is still one a channel can speak into.** The words go
-        # somewhere `also_say` can reach for exactly as long as this turn will read them.
-        reachable = (Words(
-            agent, request.conversation, turn,
-            caller_agent=(request.caller_agent
-                          if request.situation == instructions.AGENT_TO_AGENT else None))
-                     if can["steer"] and saying is None else None)
-        if ours is not None:
-            ours.can_reach(reachable)
-        # A provider may invoke `rundesk messages` to recover context during this turn. SQLite's
-        # WAL reader needs the shared-memory sibling; some provider sandboxes may read the agent
-        # directory but not create that file. Holding one gateway reader keeps the sidecars alive
-        # for the documented child command, and the context managers close both on every path.
-        with records.reading(directory.records(agent)):
-            with _reachable(agent, request.conversation, reachable):
-                said, stream = _the_brain(
-                    request, provider_name, told, turn, held, can, watching,
-                    saying if saying is not None else (reachable.each() if reachable else None),
-                    reachable, ours)
-        settling.update(_became(
-            request, turn, said, stream, can, provider_name,
-            began_at, _how_big(raw), time.monotonic() - began, ours=ours,
-            provider_alias=provider_alias))
+        reading = request.access_mode == protocol.ACCESS_READ
+        # **A read-only turn stands in a folder made for it and nothing else** — empty, outside the
+        # agent's home and every repository, gone when the turn ends — and is handed none of the
+        # owner's stored values and none of the agent's skills. What it may read is what it was
+        # asked; the adapter maps `read` onto its brain's own read-only mode.
+        nowhere = Path(tempfile.mkdtemp(prefix="rundesk-read-only-")).resolve() if reading else None
+        try:
+            told = environment.for_turn(
+                agent=agent, home=nowhere or directory.home(agent),
+                provider_home=adapters.home(agent, provider_name),
+                skills=nowhere or grants.where(agent), turn=turn, access_mode=request.access_mode,
+                raw=raw, model=effective_model, resume=resume,
+                settings=settings, answering=request.answering,
+                preface=prompt.text, owners={} if reading else environment.owners_own(),
+                provider_alias=provider_alias, provider_account_home=account_home)
+            # **A turn nobody passed words to is still one a channel can speak into.** The words go
+            # somewhere `also_say` can reach for exactly as long as this turn will read them.
+            reachable = (Words(
+                agent, request.conversation, turn,
+                caller_agent=(request.caller_agent
+                              if request.situation == instructions.AGENT_TO_AGENT else None))
+                         if can["steer"] and saying is None else None)
+            if ours is not None:
+                ours.can_reach(reachable)
+            # A provider may invoke `rundesk messages` to recover context during this turn. SQLite's
+            # WAL reader needs the shared-memory sibling; some provider sandboxes may read the agent
+            # directory but not create that file. Holding one gateway reader keeps the sidecars alive
+            # for the documented child command, and the context managers close both on every path.
+            with records.reading(directory.records(agent)):
+                with _reachable(agent, request.conversation, reachable):
+                    said, stream = _the_brain(
+                        request, provider_name, told, turn, held, can, watching,
+                        saying if saying is not None else (reachable.each() if reachable else None),
+                        reachable, ours)
+            settling.update(_became(
+                request, turn, said, stream, can, provider_name,
+                began_at, _how_big(raw), time.monotonic() - began, ours=ours,
+                provider_alias=provider_alias))
+        finally:
+            if nowhere is not None:
+                shutil.rmtree(str(nowhere), ignore_errors=True)
     return settling.outcome
 
 
@@ -954,6 +967,11 @@ def _admit(request: Request) -> _TurnAdmission:
         can = protocol.parse_capabilities(adapters.capabilities(provider_name, settings))
         if provider_alias is not None and not can.get("account_aliases"):
             raise NotRunnable(f"the {provider_name} adapter does not support account aliases")
+        reading = request.access_mode == protocol.ACCESS_READ
+        if reading and not can.get("read_only"):
+            # Refused rather than run: a brain that cannot be held read-only would be handed the
+            # whole machine for work somebody asked to keep read-only.
+            raise NotRunnable(f"the {provider_name} adapter cannot keep a turn read-only")
 
         may_hand_off = (request.situation == instructions.USER_TO_AGENT
                         and request.access_mode != protocol.ACCESS_READ)
@@ -962,7 +980,9 @@ def _admit(request: Request) -> _TurnAdmission:
         prompt = instructions.build(situation=request.situation,
                                     variables=_about(request, provider_name, skill_names),
                                     additions=request.additions, team=teammates)
-        resume = (None if request.fresh else kept.get_session(
+        # A read-only turn never carries a session on: what an earlier turn could do is not what
+        # this one may, and nothing it says is kept to be carried on from either (see `_became`).
+        resume = (None if request.fresh or reading else kept.get_session(
             agent, request.conversation, provider_name, provider_alias))
         if request.lifecycle_continuation:
             safe_resume = bool(
@@ -1228,7 +1248,7 @@ def _became(request: Request, turn: int, said: List[Dict[str, Any]], stream,
     if remembered.strip():
         arriving.said_by_agent_into(agent, request.conversation, remembered, turn=turn)
     handle = protocol.resume_handle(said)
-    if handle and can["resume"]:
+    if handle and can["resume"] and request.access_mode != protocol.ACCESS_READ:
         if ours is None:
             kept.save_session(agent, request.conversation, provider_name, handle, provider_alias)
         else:

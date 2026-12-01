@@ -1108,6 +1108,58 @@ class AMessageOnAChannelIsAnswered(Answering):
             "a stranger's message reached a brain")
 
 
+class ReadOnlyWorkIsAnswered(Answering):
+    """An arrival the adapter marked `access: read` is one read-only turn and one text delivery."""
+
+    def setUp(self):
+        super().setUp()
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True})
+
+    def deliveries(self):
+        return [one for one in self.what_it_was_told() if one.get("do") == "deliver"]
+
+    def answered(self, **also):
+        self.a_channel(saying=self.a_message_arrived(access="read", **also))
+        self.hosting_now()
+        turn = self.waited_for_a_turn()
+        self.assertTrue(self.waited_until(
+            lambda: any(one in self.marks() for one in (answering.DONE, answering.FAILED))))
+        return turn
+
+    def test_it_runs_as_a_read_only_turn_that_carries_nothing_on(self):
+        turn = self.answered()
+        self.assertEqual("read", turn["access_mode"])
+        self.assertEqual(0, turn["session_resumed"])
+
+    def test_its_whole_answer_goes_back_as_one_delivery_of_text_and_nothing_else(self):
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True},
+                             linked_a_file_it_made=True)
+        self.answered()
+        self.assertIn(answering.DONE, self.marks())
+        deliveries = self.deliveries()
+        self.assertEqual(1, len(deliveries), deliveries)
+        # The brain's words exactly as it said them: a link stays words and is never made a file.
+        self.assertIn("Here is what you asked for: [the chart](", deliveries[0]["text"])
+        self.assertEqual("8841", deliveries[0].get("reply_to"))
+        for absent in ("files", "cost", "remark"):
+            self.assertNotIn(absent, deliveries[0])
+        # Nothing is shown while it works: the one delivery is the whole of what it says.
+        self.assertEqual([], self.activity())
+
+    def test_an_answer_past_what_one_delivery_carries_is_not_cut_into_pieces(self):
+        self.answered(text="x" * (delivery.WHEN_UNSAID + 10))
+        self.assertEqual([], self.deliveries())
+        self.assertIn(answering.FAILED, self.marks())
+
+    def test_a_brain_that_cannot_be_held_read_only_answers_nothing(self):
+        self.a_stand_in_told(self.agent)
+        self.a_channel(saying=self.a_message_arrived(access="read"))
+        self.hosting_now()
+        self.assertTrue(self.waited_until(lambda: answering.FAILED in self.marks()))
+        self.assertEqual([], self.deliveries())
+        self.assertEqual([], kept.list_turns(self.agent))
+
+
 class ATurnThatMadeSomethingAndSaidNothing(Answering):
     """**A file counts as an answer** — `protocol.has_answer` says so, and the turn is `done`.
 

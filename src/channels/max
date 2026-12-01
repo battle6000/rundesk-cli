@@ -62,6 +62,11 @@ A_SEARCH = ((getattr(os, "O_SEARCH", getattr(os, "O_EXEC", 0x40000000))
 A_RUN = re.compile(r"[1-9][0-9]*\.[1-9][0-9]*")
 A_MEMBER = re.compile(r"m[1-9][0-9]*")
 A_THREAD = re.compile(r"t[1-9][0-9]*")
+#: Said on every `check`: this build runs a run Max marks `read_only` as a read-only turn (a fresh
+#: empty folder, no secrets, no Max key, no session, the brain's own read-only mode) and answers it
+#: with one text-only delivery. Max holds a binding to read-only work only while its latest check
+#: said so, so the header goes on every check this build makes, `--check` included.
+READ_ONLY_WORK = ("Rundesk-Read-Only-Work", "1")
 #: Test only: names one SIGKILL point for an end-to-end failure run (contract §20 F5). Inert unless set.
 KILL_AT = "RUNDESK_TEST_KILL_AT"
 AFTER_CLAIM = "adapter-after-claim"
@@ -239,6 +244,8 @@ class Client:
     def open(self, method: str, route: str, payload: Optional[bytes] = None,
              content: str = "", query: Optional[Dict[str, Any]] = None) -> Any:
         headers = {"Authorization": "Bearer " + self.secret, "Accept": "application/json"}
+        if route == "check":
+            headers[READ_ONLY_WORK[0]] = READ_ONLY_WORK[1]
         if content:
             headers["Content-Type"] = content
         url = self.base + "/" + route
@@ -883,8 +890,10 @@ class Core:
             killed_for_a_test(self.home, AFTER_CLAIM)
             with self.lock:
                 self.pending[receipt] = (now + min(60, 3 * (2 ** min(tries, 5))), tries + 1)
+            read_only = run.get("read_only") is True
             try:
-                landed = self.fetched(run.get("attachments") or [], receipt)
+                # Read-only work brings nothing onto this machine: its request is the whole of it.
+                landed = [] if read_only else self.fetched(run.get("attachments") or [], receipt)
             except (OSError, ValueError, http.client.HTTPException) as why:
                 # Not handed on: the claimed run is offered again after its backoff.
                 self.note("Max file deferred for %s (%s)" % (receipt, why))
@@ -893,6 +902,8 @@ class Core:
                        ("conversation", "user", "display", "where", "external_place", "text", "reply_to")
                        if key in run}
             arrived.update(say="arrived", external_id=receipt, receipt=receipt)
+            if read_only:
+                arrived["access"] = "read"
             if landed:
                 arrived["attachments"] = landed
             self.say(arrived)

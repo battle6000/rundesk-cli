@@ -187,6 +187,10 @@ NEVER_AGAIN = float("inf")
 #: saying so, and an acknowledgement cannot tell that from an answer.
 SEEN = "seen"
 
+#: The one value an `arrived` may give `access`: the message is read-only work. The same word the
+#: records keep for it, so the adapter's spelling and the stored one cannot drift apart.
+READ_ONLY = arriving.READ_ONLY
+
 #: How many deliveries one adapter may have in flight before the oldest is forgotten. Nothing here
 #: needs them for long — an acknowledgement takes a round trip — and the bound is what stops an
 #: adapter that never acknowledges one from leaving an entry behind for every delivery in a gateway
@@ -308,13 +312,17 @@ class Answering(Protocol):
     `landed` says whether this message was **fresh**. A redelivery is the same message arriving
     twice, and answering it twice is the failure this exists to prevent.
 
+    `read_only` says the adapter handed this message over as read-only work: it is answered by a
+    read-only turn, whose whole answer goes back as one text-only delivery, or not at all.
+
     `busy` is asked before a message is marked, and it is the one question this module cannot answer
     for itself: whether a turn is already running in that conversation. What a turn *is* lives a
     layer up, so the question is published here and answered there.
     """
 
     def answer(self, agent: str, kind: str, place: str, who: str, body: str,
-               external_id: Optional[str], landed: arriving.Landed) -> bool:
+               external_id: Optional[str], landed: arriving.Landed,
+               read_only: bool = False) -> bool:
         ...
 
     def busy(self, agent: str, conversation: int) -> bool:
@@ -672,7 +680,7 @@ def _answered_pending(agent: str, watching: Watching, answering: Answering) -> N
                 continue
             if answering.answer(
                     agent, pending.channel, pending.place, pending.author_id, pending.body,
-                    pending.external_id, pending.landed):
+                    pending.external_id, pending.landed, read_only=pending.read_only):
                 conversations_started.add(pending.landed.conversation)
                 started += 1
                 if started >= PENDING_STARTED_AT_MOST:
@@ -1547,9 +1555,14 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any],
     brought = record.get("attachments")
     brought = brought if isinstance(brought, list) else []
     external = _a_text(record.get("external_id"))
-    if not place:
+    # **Read-only work is said, never guessed, and a word this release does not know is refused.**
+    # Answering a misspelt `access` as an ordinary message would hand work the adapter asked to keep
+    # read-only the whole machine, so nothing is recorded and the adapter is told it was invalid.
+    access = record.get("access")
+    if not place or access not in (None, READ_ONLY):
         _received(where, one, record, "invalid")
         return
+    read_only = access == READ_ONLY
     if not body and not brought:
         _received(where, one, record, "invalid")
         return
@@ -1570,8 +1583,10 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any],
     # Last of the three blocks, because it is the one about the message rather than its contents —
     # what was attached and what was being answered both belong nearer what somebody typed.
     body = _also_who(body, record.get("display"), record.get("where"), record.get("mention"))
-    landed = arriving.recorded(agent, kind, place, who, body, external)
-    if external and not _joining_one(agent, one, landed):
+    landed = arriving.recorded(agent, kind, place, who, body, external, read_only=read_only)
+    # Read-only work never joins a turn already running: that turn may have the whole machine, and
+    # what a person asked to keep read-only would be read by it.
+    if external and (read_only or not _joining_one(agent, one, landed)):
         # **The mark belongs to the message that starts a turn, and to no other.** Said the moment it
         # is written down rather than when something answers it — a message arriving is the whole of
         # that event — and said on a redelivery too, because the mark belongs to the message and an
@@ -1593,7 +1608,7 @@ def _arrived(agent: str, where: Path, one: Running, record: Dict[str, Any],
         return
     # **Handed on, never run here.** This is the thread reading one adapter's output, and a turn
     # takes minutes — see `Answering`.
-    one.answering.answer(agent, kind, place, who, body, external, landed)
+    one.answering.answer(agent, kind, place, who, body, external, landed, read_only=read_only)
 
 
 def _armed_for_a_test(channel: Path, point: str) -> bool:

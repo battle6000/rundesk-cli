@@ -48,6 +48,10 @@ BY_AGENT = "agent"
 BY_USER = "user"
 BY_RUNDESK = "rundesk"
 
+#: What `conversation_messages.access` holds for a message that arrived as read-only work (step
+#: `0015`). An ordinary message holds nothing there; there is no second spelling of *ordinary*.
+READ_ONLY = "read"
+
 #: How much of one message is kept. Bounded because this is a stranger's text arriving on somebody
 #: else's schedule, and an agent's records are not somewhere a chat platform gets to fill. Generous
 #: enough that no ordinary message is touched.
@@ -119,21 +123,28 @@ class Pending(NamedTuple):
     body: str
     external_id: Optional[str]
     landed: Landed
+    #: Whether it arrived as read-only work, and so may only ever be answered by a read-only turn.
+    read_only: bool = False
 
 
 def recorded(agent: str, channel: str, place: str, author_id: str, body: str,
-             external_id: Optional[str] = None, when: Optional[datetime] = None) -> Landed:
+             external_id: Optional[str] = None, when: Optional[datetime] = None,
+             read_only: bool = False) -> Landed:
     """Write down one thing that arrived, making its conversation if this is the first of them.
 
     Both writes are in one transaction: a conversation with nothing in it is a row nothing would
     ever look at again, and a message whose conversation failed to land has nowhere to hang.
+
+    `read_only` is kept on the row, because it has to outlive this gateway: a sweep that answers
+    the row after a restart reads it from here, and a row that forgot it would be answered with
+    the whole machine available. A redelivery keeps whatever the first arrival said.
     """
     said = _bounded(body)
     now = _now(when)
     with records.writing(directory.records(agent)) as conn:
         conversation = _conversation(conn, agent, FROM_CHANNEL, place, channel, now)
         message, fresh = _message(conn, agent, conversation, BY_USER, author_id, said,
-                                  external_id, now)
+                                  external_id, now, access=READ_ONLY if read_only else None)
     return Landed(conversation, message, fresh)
 
 
@@ -424,7 +435,7 @@ def pending_on_channels(agent: str, most: int,
     with records.reading(directory.records(agent)) as conn:
         found = _rows(
             conn, agent,
-            "SELECT m.id, m.conversation_id, m.author_id, m.body, m.external_id,"
+            "SELECT m.id, m.conversation_id, m.author_id, m.body, m.external_id, m.access,"
             " c.channel, c.source_id FROM conversation_messages AS m"
             " JOIN conversations AS c ON c.id = m.conversation_id"
             " WHERE c.source = ? AND m.author = ? AND m.turn_id IS NULL"
@@ -439,7 +450,8 @@ def pending_on_channels(agent: str, most: int,
         channel=str(one["channel"] or ""), place=str(one["source_id"]),
         author_id=str(one["author_id"]), body=str(one["body"] or ""),
         external_id=(str(one["external_id"]) if one["external_id"] is not None else None),
-        landed=Landed(int(one["conversation_id"]), int(one["id"]), True)) for one in found]
+        landed=Landed(int(one["conversation_id"]), int(one["id"]), True),
+        read_only=one["access"] == READ_ONLY) for one in found]
 
 
 def turn_for_message(agent: str, conversation: int, message: int) -> Optional[int]:
@@ -739,7 +751,7 @@ def _conversation(conn: sqlite3.Connection, agent: str, source: str, source_id: 
 
 def _message(conn: sqlite3.Connection, agent: str, conversation: int, author: str,
              author_id: str, body: str, external_id: Optional[str], now: str,
-             turn: Optional[int] = None) -> tuple:
+             turn: Optional[int] = None, access: Optional[str] = None) -> tuple:
     """Write one message down, or find the one already there. Hands back `(id, fresh)`.
 
     The same insert-then-read shape and for the same reason, with one difference worth naming: a
@@ -749,7 +761,7 @@ def _message(conn: sqlite3.Connection, agent: str, conversation: int, author: st
     """
     said = _rows(conn, agent,
                  "INSERT INTO conversation_messages (conversation_id, author, author_id, body,"
-                 " external_id, created_at, turn_id) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                 " external_id, created_at, turn_id, access) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
                  # **The `WHERE` is not optional and is not decoration.** The index behind this is
                  # partial, and SQLite matches an `ON CONFLICT` target to an index by its columns
                  # *and* its predicate — without it the statement is refused outright with "does not
@@ -758,7 +770,7 @@ def _message(conn: sqlite3.Connection, agent: str, conversation: int, author: st
                  # therefore conflicts with nothing, which is why every such message is fresh.
                  " ON CONFLICT (conversation_id, external_id) WHERE external_id IS NOT NULL"
                  " DO NOTHING",
-                 (conversation, author, author_id, body, external_id, now, turn))
+                 (conversation, author, author_id, body, external_id, now, turn, access))
     if said.rowcount:
         return int(said.lastrowid), True
     found = _rows(conn, agent,

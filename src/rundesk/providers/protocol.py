@@ -76,12 +76,16 @@ DID = ("read", "search", "run", "edit", "list", "make", "delegate",
 #: adapter that can be sent to mid-turn has its input held open and is given records, and one that
 #: cannot is given the prompt and told there is no more. Declared rather than attempted, because
 #: holding input open for a brain that will never read again is a turn that never ends.
-CAPABILITIES = ("tools", "resume", "model", "usage", "steer", "account_aliases")
+#:
+#: `read_only` says the adapter holds a turn asked for with `ACCESS_READ` to its brain's own
+#: read-only mode. A read-only turn on an adapter that does not say so is refused, never run.
+CAPABILITIES = ("tools", "resume", "model", "usage", "steer", "account_aliases", "read_only")
 
-#: How much of the machine a turn may touch, in rundesk's words rather than any vendor's. Two,
-#: because a posture nobody can act on is not worth carrying: an adapter maps these onto whatever
-#: its own brain understands, or ignores them. **rundesk enforces neither** — it has no way to, and
-#: pretending otherwise would be worse than saying so.
+#: How much of the machine a turn may touch, in rundesk's words rather than any vendor's. `work` is
+#: the whole of it. `read` is a turn rundesk runs in an empty folder made for it, with no session
+#: carried on and none of the owner's stored values, on an adapter that says `read_only` and so maps
+#: it onto its brain's own read-only mode. **rundesk cannot see inside a brain**: what holds a `read`
+#: turn there is that brain's own mode, and a brain without one is not given the turn.
 ACCESS_READ = "read"
 ACCESS_WORK = "work"
 ACCESS_MODES = (ACCESS_READ, ACCESS_WORK)

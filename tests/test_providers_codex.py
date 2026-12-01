@@ -139,6 +139,9 @@ class Capabilities(support.Isolated):
         need the brain to be installed to say what the adapter can do."""
         self.assertNotIn("codex_cli", self.asked())
 
+    def test_it_says_it_can_hold_a_turn_read_only(self):
+        self.assertIs(True, self.asked()["read_only"])
+
 
 class OneCapturedTurn(support.Isolated):
 
@@ -260,6 +263,11 @@ for line in sys.stdin:
         continue
     if said.get("method") == "initialize":
         print(json.dumps({"id": said["id"], "result": {}}), flush=True)
+    elif said.get("method") == "config/read":
+        config = os.environ.get("CONFIG_READ", "{}")
+        print(json.dumps({"id": said["id"], "error": {"message": "no"}} if config == "refuse"
+                         else {"id": said["id"], "result": {"config": json.loads(config)}}),
+              flush=True)
     elif said.get("method") in ("thread/start", "thread/resume"):
         print(json.dumps({"id": said["id"], "result": {"thread": {"id": "t-1"}, "model": "m-1"}}),
               flush=True)
@@ -307,16 +315,38 @@ for line in sys.stdin:
         self.assertEqual({"type": "dangerFullAccess"},
                          self.sent("turn/start")[0]["params"]["sandboxPolicy"])
 
-    def test_a_narrower_access_mode_does_not_quietly_narrow_the_turn(self):
-        """**The teeth on the decision above.** `RUNDESK_ACCESS_MODE` is a word the seam still
-        carries and this adapter deliberately ignores, so the case that matters is the one where it
-        is set to the narrow value: a turn that came back scoped would mean the ignoring had been
-        undone somewhere, which is exactly the kind of change that looks like a tidy-up.
-        """
+    def test_a_read_turn_runs_in_the_brains_read_only_sandbox_with_no_network(self):
         self.spoken = self.spoke(RUNDESK_ACCESS_MODE="read")
-        self.assertEqual("danger-full-access", self.sent("thread/start")[0]["params"]["sandbox"])
-        self.assertEqual({"type": "dangerFullAccess"},
+        self.assertEqual("read-only", self.sent("thread/start")[0]["params"]["sandbox"])
+        self.assertEqual({"type": "readOnly", "networkAccess": False},
                          self.sent("turn/start")[0]["params"]["sandboxPolicy"])
+
+    def test_a_read_turn_switches_off_every_configured_mcp_server_plugins_and_apps(self):
+        self.spoken = self.spoke(RUNDESK_ACCESS_MODE="read", CONFIG_READ=json.dumps(
+            {"mcp_servers": {"max": {"command": "x"}, "docs": {"url": "https://example.invalid"}}}))
+        self.assertEqual({"cwd": str(self.home / "cwd")}, self.sent("config/read")[0]["params"])
+        self.assertEqual({"mcp_servers.docs.enabled": False, "mcp_servers.max.enabled": False,
+                          "features.plugins": False, "features.apps": False},
+                         self.sent("thread/start")[0]["params"]["config"])
+
+    def test_a_read_turn_is_not_begun_when_the_brain_will_not_say_which_servers_it_starts(self):
+        self.spoken = self.spoke(RUNDESK_ACCESS_MODE="read", CONFIG_READ="refuse")
+        self.assertEqual([], self.sent("thread/start"))
+        self.assertEqual([], self.sent("turn/start"))
+
+    def test_a_read_turn_never_resumes_a_thread_and_is_offered_no_skills(self):
+        skills = self.home / "skills"
+        (skills / "one").mkdir(parents=True)
+        self.spoken = self.spoke(RUNDESK_ACCESS_MODE="read", RUNDESK_RESUME="t-0",
+                                 RUNDESK_SKILLS=str(skills))
+        self.assertEqual([], self.sent("thread/resume"))
+        self.assertEqual(1, len(self.sent("thread/start")))
+        self.assertEqual([], self.sent("skills/extraRoots/set"))
+
+    def test_a_work_turn_asks_nothing_about_mcp_servers_and_switches_nothing_off(self):
+        self.spoken = self.spoke()
+        self.assertEqual([], self.sent("config/read"))
+        self.assertNotIn("config", self.sent("thread/start")[0]["params"])
 
     def test_the_preface_is_added_to_the_brains_instructions_and_never_replaces_them(self):
         """`baseInstructions` replaces what the brain was built with. Sending an owner's paragraph

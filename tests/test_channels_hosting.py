@@ -348,9 +348,12 @@ class _AnsweringStub:
         #: `True`, `False`, or an exception to raise — the third being a question nobody can answer.
         self._busy = busy
         self.answered = []
+        #: Whether each message it was handed was read-only work, in the order it was handed them.
+        self.read_only = []
 
-    def answer(self, agent, kind, place, who, body, external_id, landed):
+    def answer(self, agent, kind, place, who, body, external_id, landed, read_only=False):
         self.answered.append((place, body, external_id))
+        self.read_only.append(read_only)
         return True
 
     def busy(self, agent, conversation):
@@ -524,6 +527,21 @@ class RecoveringARecordedMessage(Hosting):
         self.assertIsNone(arriving.turn_for_message(self.agent, landed.conversation,
                                                     landed.message))
 
+    def test_a_recovered_message_that_arrived_as_read_only_work_is_answered_read_only(self):
+        # The sweep is the path a gateway that ended before a turn admitted the message leaves, and
+        # read-only work recovered there must not come back with the whole machine.
+        answering = _AnsweringStub()
+        arriving.recorded(self.agent, "discord", "w7", "2207", "draft this", "7.1",
+                          read_only=True)
+        arriving.recorded(self.agent, "discord", "1180", "2207", "an ordinary one", "8841")
+
+        hosting._answered_pending(
+            self.agent, hosting.Watching({"discord": _Connected()}, {}, {}), answering)
+
+        self.assertEqual([("w7", "draft this", "7.1"), ("1180", "an ordinary one", "8841")],
+                         answering.answered)
+        self.assertEqual([True, False], answering.read_only)
+
     def test_a_replacement_gateway_does_not_answer_until_the_adapter_is_connected(self):
         answering = _AnsweringStub()
         arriving.recorded(self.agent, "discord", "1180", "2207", "please continue", "8841")
@@ -574,7 +592,8 @@ class RecoveringARecordedMessage(Hosting):
 
     def test_rejected_old_candidates_do_not_starve_a_later_recoverable_message(self):
         class Rejecting(_AnsweringStub):
-            def answer(self, agent, kind, place, who, body, external_id, landed):
+            def answer(self, agent, kind, place, who, body, external_id, landed,
+                       read_only=False):
                 self.answered.append((place, body, external_id))
                 return body == "recover me"
 

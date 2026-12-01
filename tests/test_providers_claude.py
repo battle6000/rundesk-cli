@@ -184,6 +184,10 @@ class Capabilities(support.Isolated):
         _got, can = self.answered()
         self.assertTrue(can["account_aliases"])
 
+    def test_it_says_it_can_hold_a_turn_read_only(self):
+        _got, can = self.answered()
+        self.assertIs(True, can["read_only"])
+
 
 class AccountManagement(support.Isolated):
     def fake_claude(self, status='{"loggedIn": true, "email": "not-exported"}', code=0):
@@ -481,13 +485,25 @@ class WhatItAsksTheBrainFor(support.Isolated):
         self.spoken = self.spoke()
         self.assertIn("--dangerously-skip-permissions", self.argv())
 
-    def test_a_narrower_access_mode_does_not_quietly_narrow_the_turn(self):
-        """**The teeth on the decision above.** `RUNDESK_ACCESS_MODE` is a word the seam carries and
-        this adapter deliberately ignores, so the case that matters is the one where it is set to
-        the narrow value."""
+    def test_a_work_turn_is_not_narrowed(self):
+        self.spoken = self.spoke()
+        self.assertNotIn("--tools", self.argv())
+        self.assertNotIn("--strict-mcp-config", self.argv())
+
+    def test_a_read_turn_has_no_tools_no_mcp_server_and_skips_no_permission(self):
         self.spoken = self.spoke(RUNDESK_ACCESS_MODE="read")
-        self.assertIn("--dangerously-skip-permissions", self.argv())
-        self.assertNotIn("--allowedTools", self.argv())
+        argv = self.argv()
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertEqual("", argv[argv.index("--tools") + 1])
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertNotIn("--mcp-config", argv)
+        self.assertEqual("dontAsk", argv[argv.index("--permission-mode") + 1])
+
+    def test_a_read_turn_never_resumes_a_conversation(self):
+        self.spoken = self.spoke(RUNDESK_ACCESS_MODE="read", RUNDESK_RESUME="abc-123")
+        argv = self.argv()
+        self.assertNotIn("--resume", argv)
+        self.assertNotEqual("abc-123", argv[argv.index("--session-id") + 1])
 
     def test_the_preface_is_added_to_the_brains_instructions_and_never_replaces_them(self):
         """The replacing flag takes about 6,100 tokens of this brain's own instructions with it:
