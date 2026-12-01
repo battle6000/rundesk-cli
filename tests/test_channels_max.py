@@ -1090,7 +1090,7 @@ class ReadOnlyWork(Scripted):
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 # Stopped only once it is past its check and polling, as a running adapter is.
-                self.until(lambda: len(self.checks()) == start
+                self.until(lambda start=start: len(self.checks()) == start
                            and self.sent_headers[-1][0] != "check")
                 process.stdin.write(b'{"do":"stop"}\n')
                 process.stdin.flush()
