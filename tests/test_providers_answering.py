@@ -41,7 +41,7 @@ from rundesk.channels import kept as channels_kept
 from rundesk.core import paths
 from rundesk.delegations import hosting as delegations
 from rundesk.delegations import kept as delegations_kept
-from rundesk.providers import accounts, adapters, answering, kept, turns
+from rundesk.providers import accounts, adapters, answering, kept, protocol, turns
 from rundesk.schedules import kept as schedules_kept
 from rundesk.utils import locking, programs
 
@@ -1216,6 +1216,30 @@ class ReadOnlyWorkIsAnswered(Answering):
         by_id = {one["id"]: one for one in arriving.messages(self.agent, conversation)}
         self.assertEqual(running["id"], by_id[steer.message]["turn_id"])
         self.assertEqual(reading["id"], by_id[work.message]["turn_id"])
+
+    def test_read_only_work_that_loses_the_claim_race_is_never_said_into_the_winner(self):
+        # Review P2: the conversation looks free, another turn claims it in that same instant, and
+        # the kernel answers Busy. The work is asked again on its own; it never speaks into the turn
+        # that won, and never waits on the claim holding work admission.
+        landed = arriving.recorded(self.agent, "discord", "1180", "2207", "draft this", "8841",
+                                   read_only=True)
+        answers = answering.OnAChannel(self.where, lambda: hosting.Watching({}, {}, {}))
+        answered = turns.Outcome(turn=23, turn_status=kept.DONE, reply="the draft")
+        with mock.patch.object(turns, "busy", return_value=False), \
+                mock.patch.object(turns, "run", side_effect=[turns.Busy(), answered]) as ran, \
+                mock.patch.object(turns, "also_say", return_value=False) as said, \
+                mock.patch.object(answers, "_marked"), \
+                mock.patch.object(answers, "_delivered_whole", return_value="") as delivered:
+            answers._answered(self.agent, "discord", "1180", "draft this", "8841", landed,
+                              read_only=True)
+
+        said.assert_not_called()
+        self.assertEqual(2, ran.call_count)
+        for call in ran.call_args_list:
+            self.assertEqual(protocol.ACCESS_READ, call.args[0].access_mode)
+            self.assertTrue(call.args[0].fresh)
+            self.assertFalse(call.kwargs["waiting"])
+        delivered.assert_called_once()
 
     def test_a_brain_that_cannot_be_held_read_only_answers_nothing(self):
         self.a_stand_in_told(self.agent)
