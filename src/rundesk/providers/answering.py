@@ -186,6 +186,10 @@ TRIES = 3
 #: not see their message sit there.
 BEFORE_ASKING_AGAIN = 0.25
 
+#: How often read-only work waiting behind a turn in its conversation looks again. It never joins
+#: that turn and never holds admission waiting for it, so it waits here, asking the kernel only.
+READ_ONLY_LOOKS_EVERY = 1.0
+
 #: How long collection waits for a review worker to prove that a live or newly started turn claimed
 #: its durable result. This is admission, not completion; an idle turn reaches it before its brain
 #: starts, and an external busy turn refuses it on the ordinary bounded retry path.
@@ -533,6 +537,33 @@ class IntoAChannel:
             return "there was no channel to answer through"
         return turned_away[0] if turned_away else ""
 
+    def _delivered_whole(self, agent: str, kind: str, place: str, got: turns.Outcome,
+                         external_id: Optional[str]) -> str:
+        """Read-only work's answer: the turn's whole closing answer, as one text-only delivery.
+
+        Hands back why it was not delivered, or `""`, as `_delivered` does.
+
+        **Nothing beside the words, and nothing instead of them.** The adapter that asked for
+        read-only work reads the whole delivery as the result — a draft, an update — so no file goes
+        with it, no link is turned into one, no cost line stands above it, and it is never cut into
+        pieces: one answer is one delivery. A turn that produced no answer delivers nothing at all
+        rather than a sentence about failing, which would be read as the result; the mark the caller
+        puts on the message is what says it failed.
+        """
+        said = got.closing_response.strip() if got.turn_status == kept.DONE else ""
+        if not said:
+            return "the read-only turn produced no answer to deliver"
+        if len(said) > self._at_most(agent, kind):
+            return (f"the read-only answer is {len(said)} characters, past the "
+                    f"{self._at_most(agent, kind)} one delivery to {kind} may carry")
+        turned_away: List[str] = []
+        wrote = hosting.told(agent, self._where, self._hosted(), kind, place, [said],
+                             answering=external_id, landed_within=LANDS_WITHIN,
+                             refusals=turned_away)
+        if not wrote:
+            return "there was no channel to answer through"
+        return turned_away[0] if turned_away else ""
+
     def _cost(self, got: turns.Outcome) -> str:
         """What the turn cost, as one line — or nothing at all when nobody said.
 
@@ -607,7 +638,8 @@ class OnAChannel(IntoAChannel):
         return turns.busy(agent, conversation)
 
     def answer(self, agent: str, kind: str, place: str, who: str, body: str,
-               external_id: Optional[str], landed: arriving.Landed) -> bool:
+               external_id: Optional[str], landed: arriving.Landed,
+               read_only: bool = False) -> bool:
         """Start a turn for this message and **return at once**. Never raises.
 
         A thread rather than the caller's, for the reason `hosting.Answering` gives. Daemon, because
@@ -621,14 +653,15 @@ class OnAChannel(IntoAChannel):
             self._answering_messages.add(key)
         answering = threading.Thread(
             target=self._answered_once, name=f"answer-{kind}-{place}",
-            args=(agent, kind, place, body, external_id, landed), daemon=True)
+            args=(agent, kind, place, body, external_id, landed, read_only), daemon=True)
         answering.start()
         return True
 
     def _answered_once(self, agent: str, kind: str, place: str, body: str,
-                       external_id: Optional[str], landed: arriving.Landed) -> None:
+                       external_id: Optional[str], landed: arriving.Landed,
+                       read_only: bool = False) -> None:
         try:
-            self._answered(agent, kind, place, body, external_id, landed)
+            self._answered(agent, kind, place, body, external_id, landed, read_only)
         finally:
             with self._answering_lock:
                 self._answering_messages.discard((agent, landed.message))
@@ -639,7 +672,8 @@ class OnAChannel(IntoAChannel):
             self._pending_failures.add((agent, message))
 
     def _answered(self, agent: str, kind: str, place: str, body: str,
-                  external_id: Optional[str], landed: arriving.Landed) -> None:
+                  external_id: Optional[str], landed: arriving.Landed,
+                  read_only: bool = False) -> None:
         """One turn for one message. **Never raises** — this is a thread, and nobody is above it.
 
         **`external_id` is carried the whole way down** — it is the platform's own name for the
@@ -647,25 +681,41 @@ class OnAChannel(IntoAChannel):
         reads as an answer rather than as a remark (R-DIS-28); and the mark that says how the turn
         ended goes on *that* message rather than nowhere (R-DIS-7). Both were built and neither
         fired, because this thread was started without it and every layer below defaulted it away.
+
+        **Read-only work is a different turn with a different answer.** It runs as
+        `protocol.ACCESS_READ` and fresh, shows nothing while it works, never joins a turn already
+        running, and its whole answer goes back as one text-only delivery — see `_delivered_whole`.
         """
         work = _Work(self, agent, kind, place, external_id)
         try:
-            for again in range(TRIES):
+            # Read-only work keeps asking until its conversation is free: a later message there would
+            # leave its row superseded for the sweep, so this thread is the one that answers it.
+            for again in (itertools.count() if read_only else range(TRIES)):
                 try:
+                    while read_only and turns.busy(agent, landed.conversation):
+                        time.sleep(READ_ONLY_LOOKS_EVERY)
                     work.start()
                     watching = _Streaming(self, agent, kind, place)
                     got = turns.run(turns.Request(
                         agent=agent, prompt=body, conversation=landed.conversation,
                         situation=instructions.USER_TO_AGENT,
+                        access_mode=protocol.ACCESS_READ if read_only else protocol.ACCESS_WORK,
+                        fresh=read_only,
                         source=arriving.FROM_CHANNEL, place=place,
-                        inbound_messages=(landed.message,)), watching=watching.heard,
+                        inbound_messages=(landed.message,)),
+                        # Read-only work shows nothing while it works: its answer is one delivery.
+                        watching=None if read_only else watching.heard,
                         # The final attempt waits on the kernel's conversation claim. This thread
                         # owns the durable channel message, and without a later gateway sweep it is
                         # the one place that can guarantee an external active turn is followed by
                         # exactly one fallback turn rather than an orphaned pending row.
-                        waiting=again + 1 == TRIES)
-                    refused = self._delivered(
-                        agent, kind, place, got, external_id, tuple(watching.linked))
+                        # **Read-only work never waits there**: that wait holds the install's work
+                        # admission for as long as the running turn goes on, so nothing could be
+                        # said into it. It waits above instead, holding nothing.
+                        waiting=again + 1 == TRIES and not read_only)
+                    refused = (self._delivered_whole(agent, kind, place, got, external_id)
+                               if read_only else self._delivered(
+                                   agent, kind, place, got, external_id, tuple(watching.linked)))
                     # **One producer of the mark, and this is still it.** Turning the adapter's
                     # acknowledgement into a mark of its own was removed once and must stay removed
                     # — two producers raced and the mark a person saw was whichever record arrived
@@ -680,6 +730,10 @@ class OnAChannel(IntoAChannel):
                     work.how = "answered"
                     return
                 except turns.Busy:
+                    if read_only:
+                        # Never said into the turn in the way: it may have the whole machine.
+                        time.sleep(BEFORE_ASKING_AGAIN)
+                        continue
                     admission = turns.Admission()
                     if turns.also_say(
                             agent, landed.conversation, body, (landed.message,), admission):

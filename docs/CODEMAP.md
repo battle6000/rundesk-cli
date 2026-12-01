@@ -48,11 +48,11 @@ bridge.
 Flat, concrete, and product-agnostic. Imports only the standard library and its own siblings, carries
 no product terms, and keeps an accurate table in its `__init__.py`.
 
-## Migrations (src/rundesk/agents/steps/ — 14; src/rundesk/lifecycle/steps/ — 0)
+## Migrations (src/rundesk/agents/steps/ — 15; src/rundesk/lifecycle/steps/ — 0)
 
 Numbered, discovered, and **immutable once shipped** — never renumbered, renamed, or edited. The
 agent steps run from `0001_the_records_an_agent_keeps` to
-`0014_where_one_schedule_reports`. The lifecycle registry exists and holds no shipped step yet.
+`0015_work_that_arrives_read_only`. The lifecycle registry exists and holds no shipped step yet.
 
 ## Adapters (src/ — 7)
 

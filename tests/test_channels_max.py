@@ -155,6 +155,8 @@ class Scripted(support.Isolated):
         self.max = adapter()
         self.calls = []
         self.queries = []
+        #: Every request's route and headers, in the order Max received them.
+        self.sent_headers = []
         self.said = []
         self.release = threading.Event()
         self.recording = threading.Event()
@@ -180,6 +182,7 @@ class Scripted(support.Isolated):
                 route = split.path.split("/synthetic-tenant/", 1)[-1]
                 owner.queries.append(dict(urllib.parse.parse_qsl(split.query)))
                 owner.calls.append((route, body, self.headers.get("Authorization")))
+                owner.sent_headers.append((route, dict(self.headers.items())))
                 status, result, headers = owner.script(route, body)
                 encoded = (result if isinstance(result, bytes) else json.dumps(result).encode()) if result is not None and status != 204 else b""
                 self.send_response(status)
@@ -1041,6 +1044,80 @@ class ScriptedParity(Scripted):
         self.core.accept({"do": "state", "place": "t9", "state": "working"})
         self.core.accept({"do": "state", "place": "t9", "external_id": "1.1", "state": "seen"})
         self.assertEqual({"legacy:t9"}, self.core.open_work)
+
+
+class ReadOnlyWork(Scripted):
+    """BL379: Max holds a binding to read-only work only while its latest check said so."""
+
+    def checks(self):
+        return [headers for route, headers in self.sent_headers if route == "check"]
+
+    def test_the_client_says_it_on_check_and_only_on_check(self):
+        self.client.request("GET", "check")
+        self.client.request("GET", "inbox")
+        said = {route: headers.get("Rundesk-Read-Only-Work") for route, headers in self.sent_headers}
+        self.assertEqual({"check": "1", "inbox": None}, said)
+
+    def test_the_setup_check_says_it(self):
+        env = dict(os.environ, MAX_CHANNEL_SECRET="synthetic-secret",
+                   RUNDESK_SETTINGS=json.dumps({"endpoint": self.endpoint}))
+        out = subprocess.run([sys.executable, "-B", str(support.CHECKOUT / "src" / "channels" / "max"),
+                              "--check"], capture_output=True, text=True, timeout=20, env=env)
+        self.assertTrue(json.loads(out.stdout)["ok"], out)
+        self.assertEqual(["1"], [one.get("Rundesk-Read-Only-Work") for one in self.checks()])
+
+    def test_every_serve_start_says_it_so_every_reconnect_does(self):
+        executable = self.home / "data" / "adapters" / "max"
+        executable.parent.mkdir(parents=True)
+        shutil.copy2(support.CHECKOUT / "src" / "channels" / "max", executable)
+        env = dict(os.environ, RUNDESK_HOME=str(self.home),
+                   RUNDESK_CHANNEL_HOME=str(self.home / "data" / "agents" / "synthetic" / "channels" / "max"),
+                   RUNDESK_SETTINGS=json.dumps({"endpoint": self.endpoint}), MAX_CHANNEL_SECRET="synthetic-secret")
+        allocated = []
+
+        def reply(route, body):
+            # Max remembers the stream it allocated, so the restarted adapter's journal still matches.
+            if route == "streams":
+                allocated.append(1)
+            if route == "check":
+                return 200, {"current_stream": len(allocated[:1]), "applied_seq": 0,
+                             "max_text": 20000, "agent": "synthetic"}, {}
+            return self.reply(route, body)
+
+        self.script = reply
+        for start in (1, 2):
+            process = subprocess.Popen([sys.executable, "-B", str(executable), "serve"], env=env,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                # Stopped only once it is past its check and polling, as a running adapter is.
+                self.until(lambda start=start: len(self.checks()) == start
+                           and self.sent_headers[-1][0] != "check")
+                process.stdin.write(b'{"do":"stop"}\n')
+                process.stdin.flush()
+                out, err = process.communicate(timeout=10)
+                self.assertEqual(0, process.returncode, (out, err))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+        self.assertEqual(["1", "1"], [one.get("Rundesk-Read-Only-Work") for one in self.checks()])
+
+    def test_a_run_marked_read_only_is_handed_on_as_read_only_work_with_no_files(self):
+        run = {"run": 7, "attempt": 1, "conversation": "w7", "user": "m1", "text": "draft a reply",
+               "read_only": True, "attachments": [{"id": 9, "name": "a.pdf", "bytes": 3}]}
+        self.assertTrue(self.core.inbox({"runs": [run]}))
+        arrived = next(s for s in self.said if s.get("say") == "arrived")
+        self.assertEqual("read", arrived["access"])
+        self.assertNotIn("attachments", arrived)
+        self.assertEqual(["claim"], [c[0] for c in self.calls])
+
+    def test_a_run_without_the_mark_is_handed_on_exactly_as_before(self):
+        for n, flag in enumerate(({}, {"read_only": False}, {"read_only": "true"}), start=1):
+            run = dict({"run": n, "attempt": 1, "conversation": "t9", "user": "m1", "text": "hi"}, **flag)
+            self.core.inbox({"runs": [run]})
+        arrived = [s for s in self.said if s.get("say") == "arrived"]
+        self.assertEqual(3, len(arrived))
+        self.assertEqual([], [one for one in arrived if "access" in one])
 
 
 class SearchAndFetch(Scripted):

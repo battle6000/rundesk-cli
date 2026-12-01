@@ -82,6 +82,13 @@ import uuid
 CLAUDE = "claude"
 STREAMING = ("-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
 
+#: What a `read` turn is started with in place of the whole machine: **no built-in tool at all**
+#: (`--tools ""`), so it cannot run a command, write or read a file; no MCP server from any
+#: configuration (`--strict-mcp-config` with none named), so no server's key is in reach; and
+#: `dontAsk`, which refuses whatever was not approved beforehand, in place of skipping permissions.
+#: It can read what it was asked and answer it, and nothing else.
+READ_ONLY = ("--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk")
+
 #: How long `claude --version` may take when `--capabilities` is asked. A local exec with no network
 #: in it; a machine where that takes longer has something else wrong.
 VERSION_WITHIN = 10.0
@@ -186,7 +193,7 @@ def what_this_can_do() -> dict:
     rather than being a thing somebody has to remember.
     """
     can = {"tools": True, "resume": True, "model": True, "usage": True, "steer": True,
-           "account_aliases": True}
+           "account_aliases": True, "read_only": True}
     version = the_version()
     if version:
         can["claude_cli"] = version
@@ -215,16 +222,16 @@ def opening(session: str, resume) -> list:
     this brain's tool flags are variadic besides — one of them swallows a trailing positional and
     reports the mistake against the wrong argument.
 
-    **`RUNDESK_ACCESS_MODE` is read by nothing here, and that is the owner's decision.** Every turn
-    runs with the whole machine available to it. The seam still carries the word, and
-    `docs/extending/providers.md` still says plainly that it is a request rather than containment and that an
-    adapter may ignore it — so what is written down and what happens agree.
+    **A `work` turn runs with the whole machine available to it**, which is the owner's decision.
+    **A `read` turn is held to this brain's own read-only mode** (`READ_ONLY`), and is never a
+    conversation carried on: rundesk passes no handle for one, and one passed anyway is not used.
     """
-    argv = [*STREAMING, "--dangerously-skip-permissions"]
+    reading = os.environ.get("RUNDESK_ACCESS_MODE") == "read"
+    argv = [*STREAMING, *(READ_ONLY if reading else ("--dangerously-skip-permissions",))]
     # A conversation this process is carrying on already has an id; a new one is given the id this
     # adapter minted, so the handle exists before the first byte rather than being learned from a
     # line that may never arrive.
-    argv += ["--resume", str(resume)] if resume else ["--session-id", session]
+    argv += ["--resume", str(resume)] if resume and not reading else ["--session-id", session]
     model = os.environ.get("RUNDESK_MODEL")
     if model:
         argv += ["--model", model]
@@ -320,7 +327,9 @@ def one_turn() -> int:
         finished(False, failure_code="crashed", failure_message="rundesk sent no prompt")
         return 1
 
-    resume = os.environ.get("RUNDESK_RESUME") or None
+    # A read-only turn never carries a conversation on, whatever it was handed (see `opening`).
+    resume = (os.environ.get("RUNDESK_RESUME") or None
+              if os.environ.get("RUNDESK_ACCESS_MODE") != "read" else None)
     session = str(resume) if resume else str(uuid.uuid4())
     for again in (False, True):
         turn = Turn(where, raw, words, session, resume)

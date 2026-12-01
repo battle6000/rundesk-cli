@@ -52,7 +52,9 @@ rundesk ask ava --read-only "what changed today?"
 rundesk ask ava --model opus "review this"
 ```
 
-`--read-only` is a request sent to the provider, not an operating-system sandbox.
+`--read-only` runs a fresh turn in an empty folder with none of your stored values, held to the
+brain's own read-only mode. It is refused on a provider that has no such mode (Grok, Antigravity),
+and it is not an operating-system sandbox: Codex's read-only mode can still read files.
 
 ## 4. Keep it available
 

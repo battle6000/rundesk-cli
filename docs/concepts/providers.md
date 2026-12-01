@@ -52,7 +52,7 @@ variables, the prompt arrives on its input, and what the brain did comes back on
 | `RUNDESK_PROVIDER_HOME`, `RUNDESK_PROVIDER_ALIAS`, `RUNDESK_PROVIDER_ACCOUNT_HOME` | the provider-owned home this turn uses |
 | `RUNDESK_MODEL` | the model asked for, or unset |
 | `RUNDESK_RESUME` | the handle this conversation reached last time on this brain, or unset |
-| `RUNDESK_ACCESS_MODE` | read-only, or not |
+| `RUNDESK_ACCESS_MODE` | `read` or `work`; a `read` turn runs only on an adapter that declares `read_only` |
 | `RUNDESK_COMMAND` | the absolute `rundesk` for this install |
 | `RUNDESK_SKILLS`, `RUNDESK_SETTINGS`, `RUNDESK_PREFACE`, `RUNDESK_CONTINUITY`, `RUNDESK_RAW` | what it may read, and where its account goes |
 | `RUNDESK_DELEGATION` | set when this turn is answering one |

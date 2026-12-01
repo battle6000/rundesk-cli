@@ -172,6 +172,17 @@ The [layout](layout.md#an-agent-is-a-directory-and-everything-it-has-is-inside-i
 | Delegation | Each record is journalled and posted whole; Max renders the line |
 | Search | Pages Max's newest-first search to `limit`, stopping at 50 seconds with `partial`. Days are inclusive. A hit carries each attached file's name, type and size as Max gives them (rundesk shows the name and size), described and not fetched, so a hit with files and no text is kept and only one with neither is skipped; files come through `fetch` by the hit's `ref`. `looked` is left out unless every page counted. A scope must be `t<thread>` (a result's `external_place`) or `m<member>`; a `c<channel>` or `d` place is refused |
 | Fetch | Takes a `t<thread>/<message>` ref, rechecks Max's gates, and lands up to ten files under `fetched/<message>/<n>`, naming any it could not bring in `partial` |
+| Read-only work | Every `check` (each `serve` start, so each reconnect, and `--check`) sends `Rundesk-Read-Only-Work: 1`; Max holds a binding to read-only work only while its latest check said so. A run marked `"read_only": true` (Reply drafts, custom Feed updates) is handed on with `access: "read"` and no files fetched. See [read-only work](#read-only-work) |
+
+### Read-only work
+
+An `arrived` with `access: "read"` is answered by a read-only turn and nothing else.
+
+| | |
+|---|---|
+| Recorded | the message keeps `access = 'read'` (agent step `0015`), so a row a restarted gateway's sweep recovers is still answered read-only. Any other `access` value is refused as `invalid` and nothing is recorded |
+| Turn | `ACCESS_READ`, fresh, on a provider that declares `read_only` ([providers](../extending/providers.md)); it never joins a turn already running and nothing is shown while it works |
+| Answer | its whole closing answer, as one `deliver` of text: no files, no link turned into a file, no cost line, never split. Past the platform's limit, or a turn with no answer, delivers nothing and the message is marked `failed` |
 
 ## Going out: cut to what the platform takes
 

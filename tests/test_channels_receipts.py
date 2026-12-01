@@ -42,7 +42,7 @@ class ReceivingOnAChannel(support.Isolated):
 class RecordingReceipts(ReceivingOnAChannel):
 
     def test_a_committed_message_is_accepted_before_the_answer_starts(self):
-        def answer(*_args):
+        def answer(*_args, **_kwargs):
             self.assertEqual([{"do": "received", "receipt": "r1", "outcome": "accepted"}],
                              self.receipts())
             conversation = arriving.conversations(self.agent)[0]["id"]
@@ -102,6 +102,55 @@ class RecordingReceipts(ReceivingOnAChannel):
         self.assertEqual("x" * 64, self.receipts()[0]["receipt"])
 
 
+class ReadOnlyWork(ReceivingOnAChannel):
+    """An `arrived` an adapter marks `access: read` is read-only work, and stays so on disk."""
+
+    def answered(self, busy=False):
+        """Hand what arrives to a recorder of every `answer` call, which says whether it is busy."""
+        handed = []
+        answering = SimpleNamespace(
+            busy=lambda *_args: busy,
+            answer=lambda *args, **kwargs: handed.append((args, kwargs)) or True)
+        self.one = self.one._replace(answering=answering)
+        return handed
+
+    def told(self, do):
+        return [one for one in map(json.loads, self.pipe.getvalue().splitlines())
+                if one["do"] == do]
+
+    def test_read_only_work_is_recorded_read_only_and_answered_read_only(self):
+        handed = self.answered()
+        self.receive(access="read")
+        self.assertEqual("accepted", self.receipts()[0]["outcome"])
+        self.assertEqual([{"read_only": True}], [kwargs for _args, kwargs in handed])
+        # Kept on the row, so a gateway that ends before a turn admits it cannot lose it.
+        self.assertEqual([True], [one.read_only for one in
+                                  arriving.pending_on_channels(self.agent, 10)])
+
+    def test_an_ordinary_message_is_recorded_and_answered_as_before(self):
+        handed = self.answered()
+        self.receive()
+        self.assertEqual([{"read_only": False}], [kwargs for _args, kwargs in handed])
+        self.assertEqual([False], [one.read_only for one in
+                                   arriving.pending_on_channels(self.agent, 10)])
+
+    def test_read_only_work_never_joins_a_turn_already_running(self):
+        # A turn already running may have the whole machine. Read-only work is marked as taken up
+        # and handed to its own read-only turn, never said into that one.
+        handed = self.answered(busy=True)
+        self.receive(access="read")
+        self.assertEqual(["seen"], [one["state"] for one in self.told("state")])
+        self.assertEqual([{"read_only": True}], [kwargs for _args, kwargs in handed])
+
+    def test_an_access_this_release_does_not_know_is_invalid_and_never_recorded(self):
+        # Answering a misspelt access as ordinary would hand read-only work the whole machine.
+        for access in ("write", "READ", "", True, 1, ["read"]):
+            with self.subTest(access=access):
+                self.receive(access=access)
+        self.assertEqual(["invalid"] * 6, [one["outcome"] for one in self.receipts()])
+        self.assertEqual([], arriving.conversations(self.agent))
+
+
 class TestOnlyKillPoint(ReceivingOnAChannel):
     """The gateway's F4 point: inert unless `RUNDESK_TEST_KILL_AT` names it, and then only once."""
 
@@ -111,7 +160,7 @@ class TestOnlyKillPoint(ReceivingOnAChannel):
         self.marker.parent.mkdir(parents=True, exist_ok=True)
         self.answered = []
         self.one = self.one._replace(answering=SimpleNamespace(
-            busy=lambda *_args: False, answer=lambda *args: self.answered.append(args) or True))
+            busy=lambda *_args: False, answer=lambda *args, **_kwargs: self.answered.append(args) or True))
 
     def kill_at(self, value):
         """The environment with `KILL_AT` set to `value`, or with it absent when `value` is None."""

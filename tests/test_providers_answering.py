@@ -41,7 +41,7 @@ from rundesk.channels import kept as channels_kept
 from rundesk.core import paths
 from rundesk.delegations import hosting as delegations
 from rundesk.delegations import kept as delegations_kept
-from rundesk.providers import accounts, adapters, answering, kept, turns
+from rundesk.providers import accounts, adapters, answering, kept, protocol, turns
 from rundesk.schedules import kept as schedules_kept
 from rundesk.utils import locking, programs
 
@@ -1106,6 +1106,148 @@ class AMessageOnAChannelIsAnswered(Answering):
         self.assertFalse(
             self.waited_until(lambda: kept.list_turns(self.agent), NOT_GOING_TO_HAPPEN),
             "a stranger's message reached a brain")
+
+
+class ReadOnlyWorkIsAnswered(Answering):
+    """An arrival the adapter marked `access: read` is one read-only turn and one text delivery."""
+
+    def setUp(self):
+        super().setUp()
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True})
+
+    def deliveries(self):
+        return [one for one in self.what_it_was_told() if one.get("do") == "deliver"]
+
+    def answered(self, **also):
+        self.a_channel(saying=self.a_message_arrived(access="read", **also))
+        self.hosting_now()
+        turn = self.waited_for_a_turn()
+        self.assertTrue(self.waited_until(
+            lambda: any(one in self.marks() for one in (answering.DONE, answering.FAILED))))
+        return turn
+
+    def test_it_runs_as_a_read_only_turn_that_carries_nothing_on(self):
+        turn = self.answered()
+        self.assertEqual("read", turn["access_mode"])
+        self.assertEqual(0, turn["session_resumed"])
+
+    def test_its_whole_answer_goes_back_as_one_delivery_of_text_and_nothing_else(self):
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True},
+                             linked_a_file_it_made=True)
+        self.answered()
+        self.assertIn(answering.DONE, self.marks())
+        deliveries = self.deliveries()
+        self.assertEqual(1, len(deliveries), deliveries)
+        # The brain's words exactly as it said them: a link stays words and is never made a file.
+        self.assertIn("Here is what you asked for: [the chart](", deliveries[0]["text"])
+        self.assertEqual("8841", deliveries[0].get("reply_to"))
+        for absent in ("files", "cost", "remark"):
+            self.assertNotIn(absent, deliveries[0])
+        # Nothing is shown while it works: the one delivery is the whole of what it says.
+        self.assertEqual([], self.activity())
+
+    def test_an_answer_past_what_one_delivery_carries_is_not_cut_into_pieces(self):
+        self.answered(text="x" * (delivery.WHEN_UNSAID + 10))
+        self.assertEqual([], self.deliveries())
+        self.assertIn(answering.FAILED, self.marks())
+
+    def turns_in_order(self):
+        return sorted(kept.list_turns(self.agent), key=lambda one: one["id"])
+
+    def test_an_ordinary_message_never_joins_a_running_read_only_turn(self):
+        # Review P2: the ordinary follow-up waits for a work turn of its own; its words never reach
+        # the read-only turn or its one delivery.
+        marker = "ORDINARY-FOLLOW-UP-731"
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True}, steer=True, silent="2")
+        first = arriving.recorded(self.agent, "discord", "1180", "2207", "draft this", "8841",
+                                  read_only=True)
+        watching = hosting.Watching({}, {}, {})
+        answers = answering.OnAChannel(self.where, lambda: watching)
+        answers.answer(self.agent, "discord", "1180", "2207", "draft this", "8841", first,
+                       read_only=True)
+        self.assertTrue(self.waited_until(lambda: turns.busy(self.agent, first.conversation)))
+        follow_up = arriving.recorded(self.agent, "discord", "1180", "2207", marker, "8842")
+        answers.answer(self.agent, "discord", "1180", "2207", marker, "8842", follow_up)
+        self.assertTrue(self.waited_until(
+            lambda: len(self.turns_in_order()) == 2
+            and all(one["ended_at"] for one in self.turns_in_order())),
+            "the ordinary message never got a turn of its own")
+        reading, working = self.turns_in_order()
+        self.assertEqual(("read", "work"), (reading["access_mode"], working["access_mode"]))
+        self.assertEqual(working["id"], next(
+            one for one in arriving.messages(self.agent, first.conversation)
+            if one["id"] == follow_up.message)["turn_id"])
+        for record in kept.list_turn_records(self.agent, reading["id"]):
+            self.assertNotIn(marker, record["event_data"] or "")
+
+    def test_read_only_work_is_never_said_into_a_running_full_access_turn(self):
+        # Review P2: a full-access turn is running in the conversation when read-only work lands.
+        # The running brain never hears it, the running turn can still be steered, and the work is
+        # answered afterwards in a read-only turn of its own.
+        marker = "READ-ONLY-WORK-552"
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True}, steer=True,
+                             finish_after_steers=1)
+        self.a_channel(saying=self.a_message_arrived(text="the first"))
+        self.hosting_now()
+        self.assertTrue(self.waited_until(self.a_turn_is_running), "no turn ever started")
+        conversation = arriving.standing_in(self.agent, "1180")
+        work = arriving.recorded(self.agent, "discord", "1180", "2207", marker, "8842",
+                                 read_only=True)
+        self.answers.answer(self.agent, "discord", "1180", "2207", marker, "8842", work,
+                            read_only=True)
+        # Past every quick retry, while the running turn still waits for a word.
+        time.sleep(answering.BEFORE_ASKING_AGAIN * (answering.TRIES + 2))
+        running = self.turns_in_order()[0]
+        self.assertEqual("work", running["access_mode"])
+        steer = arriving.recorded(self.agent, "discord", "1180", "2207", "carry on", "8843")
+        self.answers.answer(self.agent, "discord", "1180", "2207", "carry on", "8843", steer)
+
+        def answered_read_only():
+            done = self.turns_in_order()
+            return len(done) == 2 and all(one["ended_at"] for one in done)
+
+        self.assertTrue(self.waited_until(answered_read_only),
+                        "the read-only work never got a turn of its own")
+        running, reading = self.turns_in_order()
+        self.assertEqual(("work", "read"), (running["access_mode"], reading["access_mode"]))
+        self.assertEqual(0, reading["session_resumed"])
+        for record in kept.list_turn_records(self.agent, running["id"]):
+            self.assertNotIn(marker, record["event_data"] or "")
+        by_id = {one["id"]: one for one in arriving.messages(self.agent, conversation)}
+        self.assertEqual(running["id"], by_id[steer.message]["turn_id"])
+        self.assertEqual(reading["id"], by_id[work.message]["turn_id"])
+
+    def test_read_only_work_that_loses_the_claim_race_is_never_said_into_the_winner(self):
+        # Review P2: the conversation looks free, another turn claims it in that same instant, and
+        # the kernel answers Busy. The work is asked again on its own; it never speaks into the turn
+        # that won, and never waits on the claim holding work admission.
+        landed = arriving.recorded(self.agent, "discord", "1180", "2207", "draft this", "8841",
+                                   read_only=True)
+        answers = answering.OnAChannel(self.where, lambda: hosting.Watching({}, {}, {}))
+        answered = turns.Outcome(turn=23, turn_status=kept.DONE, reply="the draft")
+        with mock.patch.object(turns, "busy", return_value=False), \
+                mock.patch.object(turns, "run", side_effect=[turns.Busy(), answered]) as ran, \
+                mock.patch.object(turns, "also_say", return_value=False) as said, \
+                mock.patch.object(answers, "_marked"), \
+                mock.patch.object(answers, "_delivered_whole", return_value="") as delivered:
+            answers._answered(self.agent, "discord", "1180", "draft this", "8841", landed,
+                              read_only=True)
+
+        said.assert_not_called()
+        self.assertEqual(2, ran.call_count)
+        for call in ran.call_args_list:
+            self.assertEqual(protocol.ACCESS_READ, call.args[0].access_mode)
+            self.assertTrue(call.args[0].fresh)
+            self.assertFalse(call.kwargs["waiting"])
+        delivered.assert_called_once()
+
+    def test_a_brain_that_cannot_be_held_read_only_answers_nothing(self):
+        self.a_stand_in_told(self.agent)
+        self.a_channel(saying=self.a_message_arrived(access="read"))
+        self.hosting_now()
+        self.assertTrue(self.waited_until(lambda: answering.FAILED in self.marks()))
+        self.assertEqual([], self.deliveries())
+        self.assertEqual([], kept.list_turns(self.agent))
 
 
 class ATurnThatMadeSomethingAndSaidNothing(Answering):

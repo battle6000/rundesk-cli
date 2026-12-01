@@ -115,17 +115,34 @@ WATCHING_EVERY = 0.01
 #: stream; this is what belongs on a line somebody is watching go past.
 A_SUMMARY_AT_MOST = 400
 
-#: How much of the machine a turn is asked for, in this brain's own words. **The most there is**,
-#: in both spellings its schema uses — `danger-full-access` where a mode is named and
-#: `dangerFullAccess` where a policy object is.
-#:
-#: `RUNDESK_ACCESS_MODE` is read by nothing here, and that is the owner's decision: every turn runs
-#: with the whole machine available to it. The seam still carries the word, and `docs/extending/providers.md`
-#: still says plainly that it is a request rather than containment and that an adapter may ignore
-#: it — so what is written down and what happens agree, which is the part that matters. Nothing
-#: here implies a boundary it does not keep.
+#: How much of the machine a `work` turn is asked for, in this brain's own words. **The most there
+#: is**, in both spellings its schema uses — `danger-full-access` where a mode is named and
+#: `dangerFullAccess` where a policy object is. That is the owner's decision for every `work` turn.
 SANDBOX = "danger-full-access"
 SANDBOX_POLICY = {"type": "dangerFullAccess"}
+
+#: How much a `read` turn is given: **this brain's own read-only sandbox, with no network**, in the
+#: same two spellings. Measured on 0.160.0: `thread/start` answers a thread opened this way with
+#: `sandbox: {"type": "readOnly", "networkAccess": false}`.
+READ_ONLY_SANDBOX = "read-only"
+READ_ONLY_POLICY = {"type": "readOnly", "networkAccess": False}
+
+#: What a `read` thread is also started with: **no tool that runs a command, searches the web or
+#: starts a helper**, and no plugin or connected app. The read-only sandbox stops writes and the
+#: network but not reads, and `exec_command` reads any file on the machine, so the shell is taken
+#: away rather than trusted. Measured on 0.160.0 against a loopback model endpoint: a read-only turn
+#: was offered `exec_command`, `write_stdin`, `web_search`, `multi_agent_v1`, `view_image`,
+#: `request_user_input` and three goal tools; with these it was offered `view_image` (image files by
+#: path) and `request_user_input` only. Every configured MCP server is switched off by name beside
+#: these (see `left_off`), because an empty `mcp_servers` table is merged away rather than replacing
+#: the configured ones — measured too, where a configured server started unless its `enabled` was
+#: false.
+READ_ONLY_FEATURES = {
+    "features.shell_tool": False, "features.unified_exec": False, "web_search": "disabled",
+    "features.multi_agent": False, "features.goals": False, "features.image_generation": False,
+    "features.browser_use": False, "features.computer_use": False,
+    "features.plugins": False, "features.apps": False,
+}
 
 #: Which of two servers reaches the browser from a Codex that rundesk started, said to the brain on
 #: every new thread. **Measured on 0.167.0 in a rundesk-launched turn**, with the ChatGPT desktop
@@ -244,6 +261,11 @@ def main() -> int:
 
 # ── What this can do ──────────────────────────────────────────────────────────────────────────
 
+def reading() -> bool:
+    """Whether rundesk asked for a `read` turn. Asked where each decision is made, not remembered."""
+    return os.environ.get("RUNDESK_ACCESS_MODE") == "read"
+
+
 def what_this_can_do() -> dict:
     """Asked offline, with no account and no network, and the same answer every time.
 
@@ -253,7 +275,8 @@ def what_this_can_do() -> dict:
     a vendor upgrade that changes behaviour is visible in the record afterwards rather than being a
     thing somebody has to remember.
     """
-    can = {"tools": True, "resume": True, "model": True, "usage": True, "steer": True}
+    can = {"tools": True, "resume": True, "model": True, "usage": True, "steer": True,
+           "read_only": True}
     version = the_version()
     if version:
         can["codex_cli"] = version
@@ -584,7 +607,8 @@ class Turn:
         read as working while changing nothing. It is therefore sent on the way *back* here too —
         a fresh thread reached this way is a fresh thread in every respect.
         """
-        resume = os.environ.get("RUNDESK_RESUME")
+        # A read-only turn is never a conversation carried on, whatever it was handed.
+        resume = None if reading() else os.environ.get("RUNDESK_RESUME")
         if resume:
             got = self.waited_for(
                 self.send("thread/resume", dict(self.opening(), threadId=resume)), RESUMING_WITHIN)
@@ -598,11 +622,33 @@ class Turn:
                 f"could not resume thread {resume}"
                 f"{'' if got is None else ': ' + str((got.get('error') or {}).get('message'))}"
                 f" — answering in a new one, so this turn does not carry what came before")
-        return self.waited_for(self.send("thread/start", self.starting()), HANDSHAKE_WITHIN)
+        starting = self.starting()
+        if reading():
+            left_off = self.left_off()
+            if left_off is None:
+                return {"error": {"message": "codex did not say which MCP servers it would start, "
+                                             "so a read-only turn was not begun"}}
+            starting["config"] = left_off
+        return self.waited_for(self.send("thread/start", starting), HANDSHAKE_WITHIN)
+
+    def left_off(self):
+        """What a read-only thread is started with switched off: every MCP server this brain would
+        start in `self.where`, by name, and `READ_ONLY_FEATURES`. `None` when it would not say which
+        servers those are — a read-only turn is then not begun rather than begun with them."""
+        got = self.waited_for(self.send("config/read", {"cwd": self.where}), HANDSHAKE_WITHIN)
+        if got is None or "error" in got:
+            return None
+        servers = ((got.get("result") or {}).get("config") or {}).get("mcp_servers") or {}
+        if not isinstance(servers, dict):
+            return None
+        off = {f"mcp_servers.{name}.enabled": False for name in sorted(servers)}
+        off.update(READ_ONLY_FEATURES)
+        return off
 
     def opening(self) -> dict:
         """What every way of opening a thread states, whichever way this is opening one."""
-        common = {"cwd": self.where, "sandbox": SANDBOX, "approvalPolicy": "never"}
+        common = {"cwd": self.where, "sandbox": READ_ONLY_SANDBOX if reading() else SANDBOX,
+                  "approvalPolicy": "never"}
         model = os.environ.get("RUNDESK_MODEL")
         if model:
             common["model"] = model
@@ -630,7 +676,7 @@ class Turn:
         granted no skills is offered none rather than an empty root.
         """
         skills = os.environ.get("RUNDESK_SKILLS")
-        if not skills:
+        if not skills or reading():
             return
         at = Path(skills)
         with contextlib.suppress(OSError):
@@ -646,7 +692,7 @@ class Turn:
         """
         return {"threadId": self.thread_id, "input": [{"type": "text", "text": prompt}],
                 "cwd": self.where, "approvalPolicy": "never", "summary": "auto",
-                "sandboxPolicy": dict(SANDBOX_POLICY)}
+                "sandboxPolicy": dict(READ_ONLY_POLICY if reading() else SANDBOX_POLICY)}
 
     def could_not_start(self, said: str, got) -> int:
         """A turn that never began, said in the one way rundesk can act on.

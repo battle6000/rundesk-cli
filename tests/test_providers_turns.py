@@ -217,6 +217,69 @@ class ATurnThatAnswers(WithAnAgent):
         self.assertEqual(0, opened)
 
 
+class AReadOnlyTurn(WithAnAgent):
+    """`ACCESS_READ` is a turn rundesk contains, on an adapter that says it can hold one."""
+
+    def told(self, request):
+        """Run `request`, and hand back what the adapter was told and what its folder held then."""
+        seen = {}
+        talking = turns.adapters.talking_to
+
+        def captured(named, env, *args, **kwargs):
+            seen.update(env)
+            seen["held"] = sorted(os.listdir(env["RUNDESK_CWD"]))
+            return talking(named, env, *args, **kwargs)
+
+        with mock.patch.object(turns.adapters, "talking_to", side_effect=captured):
+            got = self.run_turn(request)
+        return got, seen
+
+    def test_it_is_refused_on_an_adapter_that_cannot_hold_one(self):
+        with self.assertRaises(turns.NotRunnable):
+            self.run_turn(self.asking(access_mode=protocol.ACCESS_READ))
+        self.assertEqual([], kept.list_turns("ava"))
+
+    def test_it_stands_in_an_empty_folder_of_its_own_that_is_gone_afterwards(self):
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True})
+        got, seen = self.told(self.asking(access_mode=protocol.ACCESS_READ))
+        self.assertEqual(kept.DONE, got.turn_status)
+        self.assertEqual("read", seen["RUNDESK_ACCESS_MODE"])
+        self.assertEqual([], seen["held"])
+        home = directory.home("ava").resolve()
+        for name in ("RUNDESK_CWD", "RUNDESK_SKILLS"):
+            self.assertNotIn(str(home), seen[name])
+            self.assertNotIn(str(paths.home().resolve()), seen[name])
+            self.assertFalse(os.path.exists(seen[name]), name + " outlived the turn")
+
+    def test_it_is_handed_none_of_the_owners_stored_values(self):
+        from rundesk.core import secrets
+        secrets.stated("MAX_TOKEN", "a-synthetic-key")
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True})
+        _got, ordinary = self.told(self.asking())
+        _got, reading = self.told(self.asking(access_mode=protocol.ACCESS_READ))
+        self.assertEqual("a-synthetic-key", ordinary.get("MAX_TOKEN"))
+        self.assertNotIn("MAX_TOKEN", reading)
+
+    def test_it_never_carries_a_session_on_and_never_keeps_one(self):
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True})
+        self.run_turn()
+        conversation = self.asking().conversation
+        self.assertEqual("thread-9", kept.get_session(
+            "ava", conversation, support.A_STAND_IN, None))
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True}, session="thread-read")
+        got, seen = self.told(self.asking(access_mode=protocol.ACCESS_READ))
+        self.assertNotIn("RUNDESK_RESUME", seen)
+        self.assertEqual(0, kept.get_turn("ava", got.turn)["session_resumed"])
+        # The conversation's own session is the one the ordinary turn left, not the read turn's.
+        self.assertEqual("thread-9", kept.get_session(
+            "ava", conversation, support.A_STAND_IN, None))
+
+    def test_a_work_turn_is_told_what_it_always_was(self):
+        _got, seen = self.told(self.asking())
+        self.assertEqual("work", seen["RUNDESK_ACCESS_MODE"])
+        self.assertEqual(str(directory.home("ava")), seen["RUNDESK_CWD"])
+
+
 class WhatWasSentIsProvableAfterwards(WithAnAgent):
     def test_the_instructions_are_fingerprinted_onto_the_turn_before_anything_starts(self):
         row = kept.get_turn("ava", self.run_turn().turn)
@@ -233,6 +296,8 @@ class WhatWasSentIsProvableAfterwards(WithAnAgent):
         self.assertEqual("", said["team"])
 
     def test_team_state_is_not_read_when_a_named_handoff_cannot_be_used(self):
+        # A read-only turn is run only by an adapter that says it holds one read-only.
+        self.a_stand_in_told(self.agent, capabilities={"read_only": True})
         requests = [
             self.asking(situation=instructions.AGENT_TO_AGENT, caller_agent="bob"),
             self.asking(access_mode=protocol.ACCESS_READ),

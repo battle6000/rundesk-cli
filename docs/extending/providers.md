@@ -21,14 +21,20 @@ rather than treating a requested route as proof of the route that served the tur
 says *no* and a record that names one anyway are a contradiction, and the record is the half rundesk
 keeps as the model that answered.
 
-**Every turn runs with the whole machine available to it**, on all four. `RUNDESK_ACCESS_MODE` is
-still carried and is still what this page says it is below — a request rather than containment, which
-an adapter may map onto its brain or ignore. Three ignore it. `antigravity` maps `read` onto its
-brain's own `plan` workflow and `work` onto `accept-edits`, which is a request made in that brain's
-own vocabulary and **not** a boundary: it does not pass that brain's OS sandbox, because rundesk
-cannot enforce what a sandbox would imply, and a turn under `plan` still stands on the whole machine.
-That is the owner's decision, written here so that what is documented and what happens are the same
-thing.
+**Every `work` turn runs with the whole machine available to it**, on all four. That is the owner's
+decision, written here so that what is documented and what happens are the same thing.
+
+**A `read` turn is contained, and only on an adapter that declares `read_only`.** Rundesk runs it in
+an empty folder made for it (removed afterwards) with none of the owner's stored values, no skills,
+no session carried on and none kept; the adapter holds the brain to its own read-only mode. A `read`
+turn on an adapter that does not declare `read_only` is refused before anything runs.
+
+| Adapter | `read_only` | A `read` turn |
+|---|---|---|
+| `claude` | yes | `--tools ""` (no built-in tool), `--strict-mcp-config` with no server named, `--permission-mode dontAsk`, never `--resume` |
+| `codex` | yes | thread `sandbox: read-only`, turn `sandboxPolicy: {"type": "readOnly", "networkAccess": false}`; no shell (`shell_tool`, `unified_exec` off), no web search, helpers, goals, image generation, browser, computer, plugins or apps; every MCP server `config/read` names switched off by name; never resumed; no skill roots. Measured on 0.160.0 against a loopback model endpoint: the turn is offered `view_image` (an image file by path) and `request_user_input` only, and a configured MCP server does not start |
+| `grok` | no | refused |
+| `antigravity` | no | refused. Its `plan` workflow is a request in that brain's vocabulary, not a boundary |
 
 **`antigravity` is the one that cannot be steered**, and it says so: print mode reads its input to
 the end and starts, and no documented headless surface takes a word after that. It offers no
@@ -297,13 +303,15 @@ stdin is closed and nothing about a particular run is set.
 | `model` | you can name the model that actually answered |
 | `usage` | you report what a turn cost |
 | `steer` | you can be sent more words while a turn is still running |
+| `read_only` | you hold a `read` turn to your brain's own read-only mode. Without it, a `read` turn is refused |
 
 **Absent means no**, so `{}` is a complete and honest answer and a plain conversational CLI is first
 class rather than degraded. Anything else you put in the object is kept beside the turn and shown
 under *"it also said, and rundesk did not ask"* — a version is the most useful thing to put there,
 because it is what explains a turn six months later.
 
-**Only `steer` changes how your turn is run.** Declare it and your input is held open for the length
+**`steer` and `read_only` change how your turn is run.** `read_only` decides whether a `read` turn
+reaches you at all. Declare it and your input is held open for the length
 of the turn and you are given records; leave it out and you are given the prompt and told there is no
 more. Everything else is a claim about what to expect, recorded with the turn so that *reported no
 tools* and *has no tools* stay distinguishable afterwards.
@@ -445,10 +453,10 @@ is left out is unset, never empty** — `${RUNDESK_MODEL:-default}` is written e
 
 | | |
 |---|---|
-| `RUNDESK_CWD` | where the turn stands: the agent's own home. The brain finds the files it lives by **because it is in the directory** |
+| `RUNDESK_CWD` | where the turn stands: the agent's own home. The brain finds the files it lives by **because it is in the directory**. A `read` turn stands in an empty folder made for it instead |
 | `RUNDESK_PROVIDER_HOME` | yours, for what you must remember between turns. Named, never made |
 | `RUNDESK_AGENT`, `RUNDESK_RUN` | which agent, and which turn |
-| `RUNDESK_ACCESS_MODE` | `read` or `work`. **A request, not containment** — rundesk enforces nothing and has no way to |
+| `RUNDESK_ACCESS_MODE` | `read` or `work`. A `read` turn reaches only an adapter that declared `read_only`, which holds its brain to that brain's own read-only mode; rundesk cannot see inside a brain |
 | `RUNDESK_HOME` | which install this turn belongs to. Every `rundesk` command the agent runs reads it |
 | `RUNDESK_COMMAND` | the whole path to *this* install's `rundesk`. What works when `PATH` does not |
 | `RUNDESK_SKILLS` | where this agent's skills stand. Presenting them is yours |
