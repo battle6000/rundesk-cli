@@ -53,10 +53,10 @@ RUN = "RUNDESK_RUN"
 #: this a command run from inside a turn could tell that it was in one and not whose.
 AGENT = "RUNDESK_AGENT"
 
-#: How much of the machine this turn may touch — `read` or `work`. **A request, not containment.**
-#: rundesk enforces nothing and has no way to; an adapter maps it onto whatever its brain really has,
-#: or ignores it. Anything that described this as a boundary would be claiming a guarantee nobody
-#: can keep.
+#: How much of the machine this turn may touch — `read` or `work`. A `read` turn reaches only an
+#: adapter that declared `read_only`, which holds its brain to that brain's own read-only mode, and
+#: rundesk stands it in an empty folder with none of the owner's values (see `turns.run`). What a
+#: brain does inside its own mode is that brain's, and nothing here claims more than that.
 ACCESS_MODE = "RUNDESK_ACCESS_MODE"
 
 #: Which install this turn belongs to. **An agent runs `rundesk` from inside its own turn** — to read

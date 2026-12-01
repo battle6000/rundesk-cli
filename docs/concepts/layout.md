@@ -155,6 +155,9 @@ Rundesk's metadata; everything inside `home/` belongs to the provider's official
 not inspect it, and backups omit the whole `provider-accounts/` tree so they never copy credentials.
 After a restore, aliases must be registered and authorized again.
 
+A channel message's `access` is `read` when it arrived as read-only work and empty otherwise (agent
+step `0015`); a sweep after a restart reads it so such a row is only ever answered read-only.
+
 Agent records retain a legacy `role` column from releases that offered separate agent types. Current
 Rundesk does not read, expose, or change that value; the schema default still fills it only for
 compatibility with the immutable migration history.

@@ -462,6 +462,7 @@ for goes to stderr; see [the rules](#the-rules-that-will-bite).
 | `where` | optional | **one ordinary sentence** saying where this was said — `a direct message`, `the ops room in Acme`. Rundesk never parses it and never names a room itself; what a place is called is the one thing only you know |
 | `external_place` | optional | the platform's own id for the place this was said in. **Read, and read for one thing only** — see [who may be answered](#who-may-be-answered). Never shown, never stored, never parsed |
 | `reply_to` | optional | the earlier message this one answers — see below. Left out entirely when it answers nothing |
+| `access` | optional | `"read"` marks **read-only work**: answered only by a read-only turn on a provider that can hold one, its whole answer one text-only `deliver`. Left out for an ordinary message; any other value is refused as `invalid` — see [read-only work](../concepts/channels.md#read-only-work) |
 
 **`reply_to` is an object, and it is not the `reply_to` on a `deliver`.** One word, two records,
 two shapes, and they travel in opposite directions: outbound it is a bare id saying *this delivery is
