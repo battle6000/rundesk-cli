@@ -32,7 +32,7 @@ turn on an adapter that does not declare `read_only` is refused before anything 
 | Adapter | `read_only` | A `read` turn |
 |---|---|---|
 | `claude` | yes | `--tools ""` (no built-in tool), `--strict-mcp-config` with no server named, `--permission-mode dontAsk`, never `--resume` |
-| `codex` | yes | thread `sandbox: read-only`, turn `sandboxPolicy: {"type": "readOnly", "networkAccess": false}`; every MCP server `config/read` names switched off by name, plugins and apps off; never resumed; no skill roots. Measured on 0.160.0: a configured server did not start. Its read-only sandbox still lets the brain read files on this machine |
+| `codex` | yes | thread `sandbox: read-only`, turn `sandboxPolicy: {"type": "readOnly", "networkAccess": false}`; no shell (`shell_tool`, `unified_exec` off), no web search, helpers, goals, image generation, browser, computer, plugins or apps; every MCP server `config/read` names switched off by name; never resumed; no skill roots. Measured on 0.160.0 against a loopback model endpoint: the turn is offered `view_image` (an image file by path) and `request_user_input` only, and a configured MCP server does not start |
 | `grok` | no | refused |
 | `antigravity` | no | refused. Its `plan` workflow is a request in that brain's vocabulary, not a boundary |
 

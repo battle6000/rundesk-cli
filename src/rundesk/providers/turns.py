@@ -907,11 +907,14 @@ def _held(request: Request, held: int, watching, saying,
                 provider_alias=provider_alias, provider_account_home=account_home)
             # **A turn nobody passed words to is still one a channel can speak into.** The words go
             # somewhere `also_say` can reach for exactly as long as this turn will read them.
+            # **A read-only turn is spoken into by nobody**: what it answers is the one request it
+            # was given, and a later ordinary message waits for a turn of its own rather than being
+            # taken up, and its words read, by a turn that was never asked for it.
             reachable = (Words(
                 agent, request.conversation, turn,
                 caller_agent=(request.caller_agent
                               if request.situation == instructions.AGENT_TO_AGENT else None))
-                         if can["steer"] and saying is None else None)
+                         if can["steer"] and saying is None and not reading else None)
             if ours is not None:
                 ours.can_reach(reachable)
             # A provider may invoke `rundesk messages` to recover context during this turn. SQLite's
@@ -1066,7 +1069,13 @@ def _the_brain(request: Request, provider_name: str, told: Dict[str, str], turn:
             # more — and records rather than plain text, because a brain that reads to the end of its
             # input would wait for an end that is not coming.
             stream.say(protocol.build_say_line(request.prompt))
-            speaking = _speaking(agent, turn, stream, saying, reachable=reachable)
+            if saying is None:
+                # Nobody will speak into this turn — a read-only one is published to nobody (see
+                # `run`) — so its brain is told at once that nothing more is coming, rather than
+                # left holding its input open for a word that cannot arrive.
+                stream.no_more()
+            else:
+                speaking = _speaking(agent, turn, stream, saying, reachable=reachable)
         else:
             # Told there is no more coming, so a brain that reads its input to the end can answer.
             stream.say(request.prompt)

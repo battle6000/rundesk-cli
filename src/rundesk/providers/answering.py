@@ -186,6 +186,10 @@ TRIES = 3
 #: not see their message sit there.
 BEFORE_ASKING_AGAIN = 0.25
 
+#: How often read-only work waiting behind a turn in its conversation looks again. It never joins
+#: that turn and never holds admission waiting for it, so it waits here, asking the kernel only.
+READ_ONLY_LOOKS_EVERY = 1.0
+
 #: How long collection waits for a review worker to prove that a live or newly started turn claimed
 #: its durable result. This is admission, not completion; an idle turn reaches it before its brain
 #: starts, and an external busy turn refuses it on the ordinary bounded retry path.
@@ -684,8 +688,12 @@ class OnAChannel(IntoAChannel):
         """
         work = _Work(self, agent, kind, place, external_id)
         try:
-            for again in range(TRIES):
+            # Read-only work keeps asking until its conversation is free: a later message there would
+            # leave its row superseded for the sweep, so this thread is the one that answers it.
+            for again in (itertools.count() if read_only else range(TRIES)):
                 try:
+                    while read_only and turns.busy(agent, landed.conversation):
+                        time.sleep(READ_ONLY_LOOKS_EVERY)
                     work.start()
                     watching = _Streaming(self, agent, kind, place)
                     got = turns.run(turns.Request(
@@ -701,7 +709,10 @@ class OnAChannel(IntoAChannel):
                         # owns the durable channel message, and without a later gateway sweep it is
                         # the one place that can guarantee an external active turn is followed by
                         # exactly one fallback turn rather than an orphaned pending row.
-                        waiting=again + 1 == TRIES)
+                        # **Read-only work never waits there**: that wait holds the install's work
+                        # admission for as long as the running turn goes on, so nothing could be
+                        # said into it. It waits above instead, holding nothing.
+                        waiting=again + 1 == TRIES and not read_only)
                     refused = (self._delivered_whole(agent, kind, place, got, external_id)
                                if read_only else self._delivered(
                                    agent, kind, place, got, external_id, tuple(watching.linked)))
@@ -721,8 +732,7 @@ class OnAChannel(IntoAChannel):
                 except turns.Busy:
                     if read_only:
                         # Never said into the turn in the way: it may have the whole machine.
-                        if again + 1 < TRIES:
-                            time.sleep(BEFORE_ASKING_AGAIN)
+                        time.sleep(BEFORE_ASKING_AGAIN)
                         continue
                     admission = turns.Admission()
                     if turns.also_say(

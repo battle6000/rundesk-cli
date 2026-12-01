@@ -127,11 +127,22 @@ SANDBOX_POLICY = {"type": "dangerFullAccess"}
 READ_ONLY_SANDBOX = "read-only"
 READ_ONLY_POLICY = {"type": "readOnly", "networkAccess": False}
 
-#: What a `read` thread is also started with: plugins and connected apps off. Every configured MCP
-#: server is switched off by name beside these (see `left_off`), because an empty `mcp_servers`
-#: table is merged away rather than replacing the configured ones — measured on 0.160.0, where a
-#: server configured in `config.toml` started on `thread/start` unless its own `enabled` was false.
-READ_ONLY_FEATURES = {"features.plugins": False, "features.apps": False}
+#: What a `read` thread is also started with: **no tool that runs a command, searches the web or
+#: starts a helper**, and no plugin or connected app. The read-only sandbox stops writes and the
+#: network but not reads, and `exec_command` reads any file on the machine, so the shell is taken
+#: away rather than trusted. Measured on 0.160.0 against a loopback model endpoint: a read-only turn
+#: was offered `exec_command`, `write_stdin`, `web_search`, `multi_agent_v1`, `view_image`,
+#: `request_user_input` and three goal tools; with these it was offered `view_image` (image files by
+#: path) and `request_user_input` only. Every configured MCP server is switched off by name beside
+#: these (see `left_off`), because an empty `mcp_servers` table is merged away rather than replacing
+#: the configured ones — measured too, where a configured server started unless its `enabled` was
+#: false.
+READ_ONLY_FEATURES = {
+    "features.shell_tool": False, "features.unified_exec": False, "web_search": "disabled",
+    "features.multi_agent": False, "features.goals": False, "features.image_generation": False,
+    "features.browser_use": False, "features.computer_use": False,
+    "features.plugins": False, "features.apps": False,
+}
 
 #: Which of two servers reaches the browser from a Codex that rundesk started, said to the brain on
 #: every new thread. **Measured on 0.167.0 in a rundesk-launched turn**, with the ChatGPT desktop

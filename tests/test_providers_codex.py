@@ -321,11 +321,15 @@ for line in sys.stdin:
         self.assertEqual({"type": "readOnly", "networkAccess": False},
                          self.sent("turn/start")[0]["params"]["sandboxPolicy"])
 
-    def test_a_read_turn_switches_off_every_configured_mcp_server_plugins_and_apps(self):
+    def test_a_read_turn_has_no_shell_web_search_or_helper_and_no_mcp_server(self):
         self.spoken = self.spoke(RUNDESK_ACCESS_MODE="read", CONFIG_READ=json.dumps(
             {"mcp_servers": {"max": {"command": "x"}, "docs": {"url": "https://example.invalid"}}}))
         self.assertEqual({"cwd": str(self.home / "cwd")}, self.sent("config/read")[0]["params"])
         self.assertEqual({"mcp_servers.docs.enabled": False, "mcp_servers.max.enabled": False,
+                          "features.shell_tool": False, "features.unified_exec": False,
+                          "web_search": "disabled", "features.multi_agent": False,
+                          "features.goals": False, "features.image_generation": False,
+                          "features.browser_use": False, "features.computer_use": False,
                           "features.plugins": False, "features.apps": False},
                          self.sent("thread/start")[0]["params"]["config"])
 
