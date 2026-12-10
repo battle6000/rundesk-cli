@@ -115,10 +115,12 @@ Replace `ava` with the agent's name and the example ID with your own. Rundesk as
 without echoing it, connects to Discord, verifies Message Content Intent, and only then saves the
 channel.
 
-Use `--notify` for the first channel you add. `--allow` controls who may reach the agent and who
-receives private gateway notices, schedule results, and returned delegated work. `--notify` selects
-Discord as the adapter for those unsolicited messages. Direct replies still go only to the DM,
-room, or thread that asked.
+Use `--notify` for the first channel you add. `--allow` controls who may reach the agent, and each
+sender entry also receives private gateway notices, schedule results, and returned delegated work.
+`--notify` selects Discord as the adapter for those unsolicited messages. Direct replies still go
+only to the DM, room, or thread that asked. A `place:<channel id>` entry lets anybody in that exact
+channel reach the agent — a thread is a channel of its own — without receiving any of those
+messages.
 
 On success, save the printed **invite** URL and open it to add the bot to a server. The URL already
 contains Rundesk's required scopes and permissions. The bot is not in a server until someone with

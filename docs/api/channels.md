@@ -179,9 +179,10 @@ is not an error; the only sign is `told no` in the block above. The up-notice is
 notified channel having reached its platform, and an agent with no notified channel counts as ready
 rather than waiting for a connection that will never exist.
 
-So **make Discord the notified channel on the first channel added**. Every allowed user receives
-their own private copy while direct answers remain in the conversation that asked. Adding it later
-is `channels configure <agent> <adapter> --notify`, followed by a gateway restart: the
+So **make Discord the notified channel on the first channel added**. Every allowed sender receives
+their own private copy while direct answers remain in the conversation that asked; a `place:` entry
+admits people there without making them recipients. Adding it later is
+`channels configure <agent> <adapter> --notify`, followed by a gateway restart: the
 up-notice is said once per gateway, and one already running has said it.
 
 **An empty allow list authorises nobody, never everybody**, so leaving `--allow` off is refused —
@@ -239,8 +240,8 @@ rather than a bare `--` because argparse matches positionals in contiguous runs,
 them makes the most natural spelling of `--` an `unrecognized arguments` error.
 
 `--notify` makes this the channel adapter unprompted things go through. At most one channel per agent
-may be that. The shipped Discord adapter privately resolves every allowed user; the adapter-reported
-place remains the compatible destination for adapters that do not fan out.
+may be that. The shipped Discord adapter privately resolves every allowed sender; the
+adapter-reported place remains the compatible destination for adapters that do not fan out.
 
 #### Moving an existing channel onto the agent's own name
 

@@ -1009,6 +1009,79 @@ class WhereAMessageIsAnswered(Records):
         self.assertEqual(message.named, [])
 
 
+class WhoAPlaceAdmits(Records):
+    """A place entry lets anybody in that exact place through, and says where so rundesk decides."""
+
+    def arriving(self, message: Message, places: List[str]) -> List[Dict[str, Any]]:
+        async def exchange(reaching: Any) -> None:
+            reaching.places = places
+            await reaching._arrived(message)
+        return self.during(exchange)
+
+    def test_a_direct_message_from_an_allowed_place_arrives_saying_where(self) -> None:
+        # Nobody named as a sender: the place alone is what lets this through.
+        someone = Person(33)
+        message = Message(43, DMChannel(3300), someone, "hello")
+        arrived = self.only(self.arriving(message, ["3300"]), "arrived")
+        self.assertEqual("33", arrived["user"])
+        self.assertEqual("3300", arrived["external_place"])
+        self.assertEqual("3300", arrived["conversation"])
+
+    def test_an_allowed_sender_says_where_too(self) -> None:
+        # Rundesk admits by sender or by place, and it can only check a place it was told.
+        message = Message(44, DMChannel(700), self.asker, "hello")
+        self.assertEqual("700", self.only(self.arriving(message, []), "arrived")["external_place"])
+
+    def test_a_stranger_somewhere_else_is_still_dropped(self) -> None:
+        stranger = Person(99)
+        message = Message(45, DMChannel(9900), stranger, "hello")
+        self.assertEqual([], self.arriving(message, ["3300"]))
+
+    def test_only_the_exact_place_is_allowed(self) -> None:
+        # An id is matched whole. A shorter one that happens to begin it names a different place.
+        someone = Person(33)
+        message = Message(46, DMChannel(3300), someone, "hello")
+        self.assertEqual([], self.arriving(message, ["330", "33000"]))
+
+    def test_an_allowed_room_still_has_to_name_us(self) -> None:
+        # A place entry is who may reach the agent, not a reason to answer every line in a room.
+        someone = Person(33)
+        quiet = Message(47, TextChannel(500), someone, "morning everyone")
+        self.assertEqual([], self.arriving(quiet, ["500"]))
+        named = Message(48, TextChannel(500), someone, "what changed?", mentions=[self.me])
+        arrived = self.only(self.arriving(named, ["500"]), "arrived")
+        self.assertEqual("500", arrived["external_place"])
+        self.assertEqual("900", arrived["conversation"])
+
+    def test_the_places_are_read_from_their_own_variable(self) -> None:
+        with mock.patch.dict(os.environ,
+                             {"RUNDESK_ALLOW": "22", "RUNDESK_ALLOW_PLACES": "3300,,500"}):
+            self.assertEqual(["3300", "500"], adapter.which_places())
+            self.assertEqual(["22"], adapter.who_may_reach())
+        with mock.patch.dict(os.environ, {"RUNDESK_ALLOW": "22"}):
+            os.environ.pop("RUNDESK_ALLOW_PLACES", None)
+            self.assertEqual([], adapter.which_places())
+
+    def test_serving_hands_the_places_to_the_connection_and_does_not_call_it_deaf(self) -> None:
+        handed: List[Any] = []
+
+        class Connecting:
+            def __init__(self, allow: List[str], places: Optional[List[str]] = None) -> None:
+                handed.append((allow, places))
+
+            async def run(self, _token: str) -> int:
+                return 0
+
+        caught = io.StringIO()
+        with mock.patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "a-token", "RUNDESK_ALLOW": "",
+                                          "RUNDESK_ALLOW_PLACES": "3300"}), \
+                mock.patch.object(adapter, "Reaching", Connecting), \
+                contextlib.redirect_stdout(caught):
+            self.assertEqual(0, asyncio.run(adapter.serving()))
+        self.assertEqual([([], ["3300"])], handed)
+        self.assertNotIn("nothing said who may reach", caught.getvalue())
+
+
 class WhenAThreadIsRefused(Records):
     """The permission may not be there, and a channel that stopped working would be worse."""
 
@@ -1131,6 +1204,22 @@ class WhoANoticeReaches(Records):
         self.assertNotIn(str(self.asker.id), refused["why"])
         self.assertNotIn(str(second.id), refused["why"])
         self.assertEqual({}, self.client.places)
+
+    def test_somebody_admitted_by_a_place_is_never_sent_a_notice(self) -> None:
+        # A place entry lets a person answer back where they are; it never makes them a recipient
+        # of everything the agent says unprompted.
+        someone = Person(33)
+        self.client.users[someone.id] = someone
+
+        async def exchange(reaching: Any) -> None:
+            reaching.allow = [str(self.asker.id)]
+            reaching.places = [str(someone.direct.id)]
+            await reaching._deliver({"do": "deliver", "id": "notice-1", "place": "999",
+                                     "text": "gateway up", "notice": True})
+
+        self.during(exchange)
+        self.assertEqual([self.asker.direct.id], list(self.client.places))
+        self.assertEqual([self.asker.id], self.client.fetched)
 
 
 class WhatADeliveryQuotes(Records):
@@ -2199,6 +2288,18 @@ class HowAGestureIsAnswered(Records):
         self.assertEqual([], [one for one in records if one.get("say") == "query"])
         self.assertEqual([adapter.NOT_YOURS],
                          [one["text"] for one in self.interaction.answered])
+
+    def test_a_place_entry_lets_nobody_press_a_command(self) -> None:
+        # Control stays with the people named as senders; a place admits messages, not gestures.
+        interaction = Interaction("status", Person(9999), place=700)
+
+        async def exchange(reaching: Any) -> None:
+            reaching.places = ["700"]
+            await self.command(reaching, "status")(interaction)
+
+        records = self.during(exchange)
+        self.assertEqual([], [one for one in records if one.get("say") == "query"])
+        self.assertEqual([adapter.NOT_YOURS], [one["text"] for one in interaction.answered])
 
     def test_shutting_down_asks_once_before_it_does_it(self) -> None:
         # A one-way door: the bot goes offline and there is no command left to bring it back.

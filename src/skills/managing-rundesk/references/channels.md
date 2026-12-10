@@ -42,7 +42,8 @@ Prefix every command with `"$RUNDESK_COMMAND"`.
    as it stands on the list. Rundesk decides admission, never the adapter, and a place entry never
    admits an event with no sender behind it.
 4. **Pass `--notify` on the first channel, and make it the owner's own direct message.** On Discord,
-   every allowed user receives unsolicited notices privately; no separate recipient list is needed.
+   every allowed sender receives unsolicited notices privately; no separate recipient list is
+   needed. A `place:` entry admits people in that exact channel without making them recipients.
    See below: this is the one setup mistake the command cannot warn about.
 5. Quote `--with` as one string. Rundesk passes those words to the adapter without a shell and does
    not interpret platform-specific options.
@@ -55,10 +56,10 @@ owner need not re-enter it for an unrelated retry.
 
 ## The notified channel, and why a first setup must not skip it
 
-**`--allow` is who may reach the agent and, on Discord, who receives its private unsolicited
-notices. `--notify` selects which channel adapter speaks first.** Only the first is required, so a
-channel added without `--notify` connects, answers when spoken to, and never says anything on its
-own.
+**`--allow` is who may reach the agent and, on Discord, its sender entries are who receives its
+private unsolicited notices. `--notify` selects which channel adapter speaks first.** Only the first
+is required, so a channel added without `--notify` connects, answers when spoken to, and never says
+anything on its own.
 
 What is lost is everything unprompted: the gateway announcing that it came up and that it is going
 down, a skill gained or revoked, a schedule's report, a delegation handing its result back. The
@@ -70,9 +71,9 @@ never exist would hold the notice for ever, which is the same silence from the o
 `--notify` leaves a working agent and one word — `told no` — in the block it prints. Observed on a
 real setup: the bot answered a DM immediately and the owner asked why it had never announced itself.
 
-- **Make Discord the notified channel** on the first channel added. Each allowed user receives their
-  own private copy; adding or denying an allowed ID changes that recipient set when the adapter next
-  starts. Direct replies still stay only in the conversation that asked.
+- **Make Discord the notified channel** on the first channel added. Each allowed sender receives
+  their own private copy; adding or denying a sender ID changes that recipient set when the adapter
+  next starts. Direct replies still stay only in the conversation that asked.
 - Adding it afterwards is `channels configure <agent> <adapter> --notify` — **then restart the
   gateway**, because the up-notice is said once per gateway and the one already running has
   said it.

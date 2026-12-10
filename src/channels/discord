@@ -663,6 +663,16 @@ def who_may_reach() -> List[str]:
     return [one for one in (os.environ.get("RUNDESK_ALLOW") or "").split(",") if one]
 
 
+def which_places() -> List[str]:
+    """The channel ids anybody may reach this agent from. Read on exactly the same terms.
+
+    **Never a notice recipient.** Unprompted notices go to the senders above and to nobody else, so
+    a place entry lets a person answer back where they are without being told everything the agent
+    says on its own.
+    """
+    return [one for one in (os.environ.get("RUNDESK_ALLOW_PLACES") or "").split(",") if one]
+
+
 def flat(said: Any, most: int = SAID_MOST) -> str:
     """One line, clipped — for a stranger's words on their way into somebody's prompt."""
     whole = " ".join(str(said or "").split())
@@ -1472,8 +1482,10 @@ class Reaching:
     been up the longest.
     """
 
-    def __init__(self, allow: List[str]) -> None:
+    def __init__(self, allow: List[str], places: Optional[List[str]] = None) -> None:
         self.allow = allow
+        #: Where anybody may reach this agent from. Read to admit a message, never to notify.
+        self.places = places or []
         self.client = None
         #: The mark now standing on a message, so the next one can be added before it is taken away.
         self.marks: Dict[str, str] = {}
@@ -1669,7 +1681,9 @@ class Reaching:
         ours = in_thread and getattr(message.channel, "owner_id", None) == (me.id if me else None)
         if not direct and not ours and not (me and me in message.mentions):
             return
-        if str(message.author.id) not in self.allow:
+        # The exact place it was said in, never what it hangs under: a thread is a place of its own.
+        place = str(message.channel.id)
+        if str(message.author.id) not in self.allow and place not in self.places:
             return
 
         text = _without_our_name(message.content, me.id if me else None)
@@ -1704,6 +1718,9 @@ class Reaching:
              # under, and this is the id that identifies the exchange somebody is actually having.
              "conversation": str(conversation),
              "place": "dm" if direct else "room",
+             # Where it was said, for rundesk to admit by place again on its own side. The check
+             # above only saves work; this is what the decision is made against.
+             "external_place": place,
              "user": str(message.author.id),
              "display": flat(getattr(message.author, "display_name", None) or message.author.name),
              # **How to mention them, beside what to call them** (R-DIS-58). Discord's own markup
@@ -2575,13 +2592,14 @@ async def serving() -> int:
         noted(f"there is no bot token — nothing set {TOKEN_FROM}", "error")
         return WILL_NOT_FIX
     allow = who_may_reach()
-    if not allow:
+    places = which_places()
+    if not allow and not places:
         # An empty list authorises nobody, so this would run perfectly and answer no one. Said out
         # loud, because a channel that is deaf by configuration looks exactly like a broken one.
         noted("nothing said who may reach this agent, so nothing said here will be answered",
               "error")
     try:
-        return await Reaching(allow).run(token)
+        return await Reaching(allow, places).run(token)
     except Refused as why:
         noted(str(why), "error")
         return WILL_NOT_FIX

@@ -81,7 +81,7 @@ rundesk gateways start ava
 ```
 
 `--notify` makes this the channel adapter unprompted things go through — gateway notices, scheduled
-results, delegation answers. Discord sends each one privately to every allowed user. The
+results, delegation answers. Discord sends each one privately to every allowed sender. The
 [full Discord setup guide](./discord.md) walks through the Developer Portal and the permissions it
 needs.
 
@@ -91,9 +91,9 @@ needs.
 rundesk schedules add ava daily --when "0 4 * * *" --ask "review yesterday's changes"
 ```
 
-The result is delivered through the agent's notified channel adapter; on Discord, every allowed user
-gets a private copy. `rundesk schedules run ava daily` runs it now, in this terminal, without using
-up the moment it was due for.
+The result is delivered through the agent's notified channel adapter; on Discord, every allowed
+sender gets a private copy. `rundesk schedules run ava daily` runs it now, in this terminal,
+without using up the moment it was due for.
 
 ## Where to go next
 

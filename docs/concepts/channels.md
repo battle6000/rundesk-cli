@@ -74,9 +74,10 @@ naming a sender, which is what every channel could do before this existed.
 
 **At most one channel may be `notified`**, held by a partial unique index. That is the channel gateway
 notices, scheduled results and other unprompted messages go to; it does not select one person. The
-shipped Discord adapter privately gives every user on that channel's allowlist one copy. The channel
-is moved in one transaction rather than set directly, because a caller that clears the old one and
-then fails to set the new leaves an agent that tells nobody anything.
+shipped Discord adapter privately gives every sender on that channel's allowlist one copy; somebody
+let in by a place entry receives none, so a place admits a person without notifying them. The
+channel is moved in one transaction rather than set directly, because a caller that clears the old
+one and then fails to set the new leaves an agent that tells nobody anything.
 
 **One caller may name its own destination instead, and it is written the same way this list is.** A
 schedule may report to one place or one person's direct message on a channel of its own choosing —
