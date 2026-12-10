@@ -21,6 +21,8 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
+from fixtures_skills import a_published_catalog
+
 import support
 from rundesk.agents import directory, records
 from rundesk.channels import arriving
@@ -31,7 +33,7 @@ from rundesk.exits import FAILED, OK, USAGE
 from rundesk.gateways import standing
 from rundesk.providers import adapters, instructions, kept, turns
 from rundesk.schedules import kept as schedules_kept
-from rundesk.skills import grants
+from rundesk.skills import catalogs, grants, library
 from rundesk.utils import locking
 
 #: The smallest legitimate adapter: it answers `--capabilities` and can do nothing.
@@ -407,6 +409,94 @@ class Instructions(Providers):
         self.assertIn("planning", out)
         self.assertNotIn("debugging", out)
         self.assertIn("unchanged since it ran", out)
+
+    def a_skill_granted(self, agent: str, name: str) -> None:
+        """A skill granted the real way, linked and doctor-ready — not only written to disk."""
+        if "acme" not in library.known():
+            library.where().mkdir(parents=True, exist_ok=True)
+            source = a_published_catalog(self.home / "published", name="acme",
+                                         skills=("planning", "debugging"))
+            with catalogs.brought(str(source)) as coming:
+                catalogs.installed(coming)
+        grants.granted(agent, library.look_up(f"acme/{name}"))
+
+    def test_a_past_admitted_turns_required_skill_directive_recomposes_and_matches(self):
+        agent = self.an_agent()
+        self.a_skill_granted(agent, "planning")
+        code, _out, err = self.rundesk(
+            "ask", agent, "what changed today?", "--require-skill", "planning")
+        self.assertEqual(OK, code, err)
+
+        code, out, err = self.rundesk("providers", "instructions", agent, "--turn", "1")
+
+        self.assertEqual(OK, code, err)
+        self.assertIn("unchanged since it ran", out)
+        self.assertIn("Required Skills", out)
+        self.assertIn("planning", out)
+
+    def test_a_gate_refused_turns_directive_recomposes_and_matches_with_truthful_wording(self):
+        """The turn was refused before a brain ran, so the report must never claim it was sent or
+        that it "ran" — the exact wording an admitted turn earns."""
+        agent = self.an_agent()
+        code, _out, err = self.rundesk(
+            "ask", agent, "what changed today?", "--require-skill", "planning")
+        self.assertEqual(FAILED, code)
+        self.assertEqual("failed", kept.get_turn(agent, 1)["turn_status"])
+
+        code, out, err = self.rundesk("providers", "instructions", agent, "--turn", "1")
+
+        self.assertEqual(OK, code, err)
+        self.assertIn("Required Skills", out)
+        self.assertIn("planning", out)
+        self.assertIn("never sent", out)
+        self.assertIn("refused", out)
+        self.assertNotIn("unchanged since it ran", out)
+        self.assertNotIn("this release composes a different prompt", out)
+
+    def test_a_gate_refused_turn_whose_composer_has_since_changed_says_so_without_claiming_it_ran(
+            self):
+        agent = self.an_agent()
+        self.rundesk("ask", agent, "what changed today?", "--require-skill", "planning")
+        with mock.patch.object(instructions, "CORE", instructions.CORE + "\n\nAnd one more rule."):
+            code, out, err = self.rundesk("providers", "instructions", agent, "--turn", "1")
+        self.assertEqual(OK, code, err)
+        self.assertIn("composes a different prompt", out)
+        self.assertIn("today's words", out)
+        self.assertIn("composed when this turn was refused", out)
+        self.assertNotIn("the ones that turn was sent", out)
+
+    def test_provenance_and_name_ordering_reconstructs_exactly(self):
+        """Standing named it first, the assignment added a second — the recomposed directive lists
+        them in that exact order, off the turn's own evidence rather than today's configuration."""
+        agent = self.an_agent()
+        self.a_skill_granted(agent, "planning")
+        self.a_skill_granted(agent, "debugging")
+        self.assertEqual(OK, self.rundesk("skills", "require", agent, "planning")[0])
+        code, _out, err = self.rundesk(
+            "ask", agent, "what changed today?", "--require-skill", "debugging")
+        self.assertEqual(OK, code, err)
+        # Today's configuration now differs from what that turn saw — proving reconstruction reads
+        # the turn's own evidence rather than re-deriving the union from current declarations.
+        self.rundesk("skills", "unrequire", agent, "planning")
+        self.rundesk("skills", "require", agent, "debugging")
+
+        code, out, err = self.rundesk("providers", "instructions", agent, "--turn", "1")
+
+        self.assertEqual(OK, code, err)
+        self.assertIn("unchanged since it ran", out)
+        said = out.split("held and ready:", 1)[1]
+        self.assertIn("planning, debugging", said)
+
+    def test_absent_requirements_reconstruct_with_no_directive_at_all(self):
+        agent = self.an_agent()
+        code, _out, err = self.rundesk("ask", agent, "what changed today?")
+        self.assertEqual(OK, code, err)
+
+        code, out, err = self.rundesk("providers", "instructions", agent, "--turn", "1")
+
+        self.assertEqual(OK, code, err)
+        self.assertIn("unchanged since it ran", out)
+        self.assertNotIn("Required Skills", out)
 
     def test_a_historical_record_without_a_team_snapshot_reports_drift(self):
         agent = self.an_agent("ava")

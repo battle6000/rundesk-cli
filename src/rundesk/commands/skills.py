@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from rundesk.agents import directory
+from rundesk.agents import directory, records, requiring
 from rundesk.commands import Subcommands, env, failed, print_json
 from rundesk.core import paths, secrets
 from rundesk.exits import FAILED, OK
@@ -44,6 +44,7 @@ from rundesk.utils.terminal import NOTHING, as_table
 TROUBLE = (library.Refused, catalogs.Refused, catalogs.HalfInstalled, grants.Refused,
            grants.HalfCopied,
            needs.Refused, archives.Refused, directory.Refused, secrets.Refused, locking.Stuck,
+           requiring.Refused, records.NotThere, records.Unreadable, records.Refused,
            OSError)
 
 
@@ -93,6 +94,17 @@ def register(sub: Subcommands) -> None:
     taken.add_argument("agent", metavar="<agent>", help="who loses it")
     taken.add_argument("skill", metavar="<skill>", help="which one, as it stands in that agent")
 
+    stood = what.add_parser(
+        "require", help="an agent may not begin a turn without this skill, held and ready")
+    stood.add_argument("agent", metavar="<agent>", help="which agent")
+    stood.add_argument("skill", metavar="<name>",
+                       help="the name it must stand under in that agent, granted or not yet")
+
+    stood_down = what.add_parser(
+        "unrequire", help="a skill is no longer a standing condition of that agent's turns")
+    stood_down.add_argument("agent", metavar="<agent>", help="which agent")
+    stood_down.add_argument("skill", metavar="<name>", help="the required name to stop requiring")
+
     every = what.add_parser("profiles", help="the accounts one skill is configured for")
     every.add_argument("skill", metavar=f"<{library.ADDRESS}>", help="which skill")
 
@@ -139,6 +151,10 @@ def cmd_skills(args: argparse.Namespace, fetching: Optional[catalogs.Fetching] =
         return _granted(args.agent, args.skill, args.alias)
     if what == "revoke":
         return _revoked(args.agent, args.skill)
+    if what == "require":
+        return _required(args.agent, args.skill)
+    if what == "unrequire":
+        return _unrequired(args.agent, args.skill)
     if what == "profiles":
         return _profiles(args.skill)
     if what == "configure":
@@ -608,6 +624,75 @@ def _revoked(agent: str, name: str) -> int:
         # for something that is not there, in the one case the command was reached for on purpose.
         print(f"        it came from {went.address}, and is still in the library" if went.resolves
               else f"        it came from {went.address}, which is no longer in the library")
+    return OK
+
+
+def _required(agent: str, name: str) -> int:
+    """Make one name a standing condition of every turn this agent is admitted for.
+
+    Declared, not checked: the name need not be granted yet, and does not have to be `doctor`-ready
+    now — that is what the admission gate asks at the moment a turn is about to begin, every time,
+    which is the whole point of a standing declaration outliving whichever grant is behind it today.
+
+    **The whole read-modify-write stands under the same install lock `providers.turns` takes to
+    admit a turn.** Two `require` calls racing each other is the ordinary way a lost update happens:
+    each reads the list before the other's write, computes its own addition, and the second write
+    throws the first away with nobody told. The same lock closes the other direction too — a turn
+    already reading this agent's configuration to decide whether it may run cannot be admitted
+    against a list half-written by a `require` still in progress, and a `require` cannot start
+    against a row a turn is mid-admission against either. `directory.known` is asked again inside the
+    lock rather than trusted from before it, because an agent removed in the gap would otherwise be
+    written for.
+    """
+    trouble = library.skill_trouble(name)
+    if trouble:
+        return _failed(trouble)
+    try:
+        with locking.only_one(paths.lock(), "this install"):
+            if agent not in directory.known():
+                return _failed(f"there is no agent called {agent}",
+                               "rundesk agents list says who there is")
+            settled = requiring.added(requiring.required_of(agent), (name,))
+            records.stated(directory.records(agent),
+                           {"required_skill_names": requiring.encoded(settled)})
+    except TROUBLE as why:
+        return _failed(str(why))
+
+    print(f"{agent} now requires {name}, held and ready, before any turn begins")
+    print(f"        standing required skills: {requiring.shown(settled)}")
+    return OK
+
+
+def _unrequired(agent: str, name: str) -> int:
+    """A skill is no longer a standing condition of this agent's turns.
+
+    The grammar is asked only once membership has already said no — a name already sitting in the
+    stored list, however it got there, has to stay removable, which an early refusal on shape alone
+    would take away from exactly the row this whole gate exists to let an operator recover.
+
+    Locked the same way `_required` is, for the same reason: removing a name is still a
+    read-decide-write, and a `require` and an `unrequire` racing each other is the same lost-update
+    shape as two `require` calls would be.
+    """
+    try:
+        with locking.only_one(paths.lock(), "this install"):
+            if agent not in directory.known():
+                return _failed(f"there is no agent called {agent}",
+                               "rundesk agents list says who there is")
+            existing = requiring.required_of(agent)
+            if name not in existing:
+                trouble = library.skill_trouble(name)
+                if trouble:
+                    return _failed(trouble)
+                return _failed(f"{agent} does not standingly require {name}")
+            settled = requiring.removed(existing, (name,))
+            records.stated(directory.records(agent),
+                           {"required_skill_names": requiring.encoded(settled)})
+    except TROUBLE as why:
+        return _failed(str(why))
+
+    print(f"{agent} no longer standingly requires {name}")
+    print(f"        standing required skills: {requiring.shown(settled)}")
     return OK
 
 

@@ -34,14 +34,14 @@ from pathlib import Path
 from unittest import mock
 
 import support
-from rundesk.agents import directory, records
+from rundesk.agents import directory, records, requiring
 from rundesk.channels import arriving, delivery, hosting
 from rundesk.channels import hosting as answering_hosting
 from rundesk.channels import kept as channels_kept
 from rundesk.core import paths
 from rundesk.delegations import hosting as delegations
 from rundesk.delegations import kept as delegations_kept
-from rundesk.providers import accounts, adapters, answering, kept, turns
+from rundesk.providers import accounts, adapters, answering, kept, protocol, turns
 from rundesk.schedules import kept as schedules_kept
 from rundesk.utils import locking, programs
 
@@ -1642,6 +1642,37 @@ class AnAnswerHandedBackReachesThePersonWhoAsked(Answering):
         self.assertTrue(result)
         stopped.assert_called_once_with(
             self.agent, landed.conversation, (landed.message,))
+
+
+class ADelegationsRequiredSkillsReachTheAnsweringTurn(Answering):
+    """`required_skill_names` off a real delegation row, through pickup, into a real admission.
+
+    Nothing mocked between `answer_this` and `turns._admit`: this is the same thread and the same
+    `Request` a live gateway builds, so what is proved here is that the wiring reaches all the way
+    through and not merely that each hop's own unit test passes in isolation.
+    """
+
+    def test_a_required_and_ungranted_skill_refuses_the_picked_up_turn(self):
+        landed = arriving.recorded_for_a_delegation(
+            self.agent, "ava", 3, "audit it", delegation_id="del-3-abcdef")
+        self.a_delegation_tenant().answer_this(
+            self.agent, landed.conversation, "del-3-abcdef", "ava",
+            required_skill_names=requiring.encoded(("writing-skills",)))
+
+        settled = self.waited_for_a_turn()
+
+        self.assertEqual("failed", settled["turn_status"])
+        self.assertEqual(protocol.REQUIRED_SKILL_NOT_READY, settled["failure_code"])
+
+    def test_no_required_skill_names_runs_exactly_as_before(self):
+        landed = arriving.recorded_for_a_delegation(
+            self.agent, "ava", 3, "audit it", delegation_id="del-3-abcdef")
+        self.a_delegation_tenant().answer_this(
+            self.agent, landed.conversation, "del-3-abcdef", "ava")
+
+        settled = self.waited_for_a_turn()
+
+        self.assertEqual("done", settled["turn_status"])
 
 
 class WhatARoomIsToldWhileWorkIsOut(Answering):

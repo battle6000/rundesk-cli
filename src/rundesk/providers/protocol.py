@@ -124,13 +124,16 @@ REFUSED = "refused"                       # the brain declined the work — a de
 CANCELLED = "cancelled"                   # somebody stopped it, or the gateway went down under it
 TIMED_OUT = "timed_out"                   # rundesk ended it: silent too long, or past the ceiling
 CRASHED = "crashed"                       # the adapter or its brain fell over
+REQUIRED_SKILL_NOT_READY = "required_skill_not_ready"  # a named skill is missing or doctor-troubled
 
 FAILURE_CODES = (SIGNED_OUT, NO_ACCESS, NO_CREDIT, USAGE_EXHAUSTED, RATE_LIMITED, CONTEXT_EXCEEDED,
-           UPSTREAM_ERROR, OFFLINE, REFUSED, CANCELLED, TIMED_OUT, CRASHED)
+           UPSTREAM_ERROR, OFFLINE, REFUSED, CANCELLED, TIMED_OUT, CRASHED, REQUIRED_SKILL_NOT_READY)
 
 #: The words rundesk may write on its own account, because they are about what rundesk did or saw
 #: rather than about what the brain decided. Everything else in `BECAUSE` has to come from the brain.
-OBSERVED_BY_RUNDESK = (CANCELLED, TIMED_OUT, CRASHED)
+#: `REQUIRED_SKILL_NOT_READY` belongs here for the same reason: the admission gate observed it before
+#: any brain was reached, never something a brain reported.
+OBSERVED_BY_RUNDESK = (CANCELLED, TIMED_OUT, CRASHED, REQUIRED_SKILL_NOT_READY)
 
 #: The words where trying the same turn again could reasonably work, once. Everything absent from
 #: this needs a person: a login to run, a card to add, a conversation to start fresh, or a decision
@@ -158,7 +161,7 @@ def needs_human_action(failure_code: Optional[str]) -> bool:
     fails identically on every message until a person logs in, and a surface that could not tell
     that apart from a transient failure would say the same thing all day.
     """
-    return failure_code in (SIGNED_OUT, NO_ACCESS, NO_CREDIT)
+    return failure_code in (SIGNED_OUT, NO_ACCESS, NO_CREDIT, REQUIRED_SKILL_NOT_READY)
 
 
 # ── Reading what an adapter said ──────────────────────────────────────────────────────────────

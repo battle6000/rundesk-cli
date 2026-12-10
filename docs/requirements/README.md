@@ -18,6 +18,7 @@ topic page — and it does not argue for the design. Every file takes the same c
 | [channel-slack.md](./channel-slack.md) | Slack, as an agent is reached on it |
 | [command-json.md](./command-json.md) | The machine-readable answer three listings give |
 | [provider-account-alias.md](./provider-account-alias.md) | Additional provider accounts, and the alias that selects one |
+| [required-skill-enforcement.md](./required-skill-enforcement.md) | A turn may not begin without a named skill, held and ready |
 | [rundesk-instructions.md](./rundesk-instructions.md) | What every turn is told, and who owns each layer of it |
 | [schedule-notification-target.md](./schedule-notification-target.md) | The one destination a schedule reports to |
 | [team-catalog.md](./team-catalog.md) | Versioned agent teams, and what an install owes their declaration |

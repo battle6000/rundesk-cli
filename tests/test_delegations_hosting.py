@@ -195,7 +195,7 @@ class StoppingWorkHandedHere(support.Isolated):
                 calls.append(("stop", args))
                 return True
 
-            def answer_this(inner, *args):
+            def answer_this(inner, *args, **more):
                 calls.append(("answer", args))
 
         hosting._answered_what_was_handed_here("bob", directory.where("bob"), Target())
@@ -219,7 +219,7 @@ class StoppingWorkHandedHere(support.Isolated):
                     raise RuntimeError("provider is leaving")
                 return True
 
-            def answer_this(inner, *args):
+            def answer_this(inner, *args, **more):
                 raise AssertionError(f"stopped work was started: {args}")
 
         hosting._answered_what_was_handed_here("bob", directory.where("bob"), Target())
@@ -235,7 +235,7 @@ class StoppingWorkHandedHere(support.Isolated):
         calls = []
 
         class Target:
-            def answer_this(inner, *args):
+            def answer_this(inner, *args, **more):
                 calls.append(args)
 
             def stop_this(inner, *args):
@@ -259,7 +259,7 @@ class StoppingWorkHandedHere(support.Isolated):
         calls = []
 
         class Target:
-            def answer_this(inner, *args):
+            def answer_this(inner, *args, **more):
                 calls.append(args)
 
             def stop_this(inner, *args):
@@ -273,6 +273,50 @@ class StoppingWorkHandedHere(support.Isolated):
         self.assertEqual([expected, expected], calls)
         self.assertIsNone(records.read(directory.records("bob"))["provider_alias"])
 
+    def test_the_rows_own_required_skill_names_reach_answer_this(self):
+        """The one thing `test_providers_answering.py`'s propagation case cannot prove on its own:
+        that this sweep actually **reads the column off the row** rather than the case supplying it
+        by hand. A fake `Target` here, exactly as every other case in this class uses, so this stays
+        drivable with no brain anywhere near it — see the module docstring."""
+        with records.writing(directory.records("ava")) as conn:
+            conn.execute(
+                "UPDATE delegations SET stop_asked_at = NULL, required_skill_names = ?"
+                " WHERE delegation_id = ?",
+                ('["writing-skills","managing-github"]', self.delegation))
+        calls = []
+
+        class Target:
+            def answer_this(inner, *args, **more):
+                calls.append((args, more))
+
+            def stop_this(inner, *args):
+                raise AssertionError(f"active work was stopped: {args}")
+
+        hosting._answered_what_was_handed_here("bob", directory.where("bob"), Target())
+
+        [(_args, kwargs)] = calls
+        self.assertEqual('["writing-skills","managing-github"]',
+                         kwargs.get("required_skill_names"))
+
+    def test_no_required_skill_names_reaches_answer_this_as_none(self):
+        with records.writing(directory.records("ava")) as conn:
+            conn.execute(
+                "UPDATE delegations SET stop_asked_at = NULL WHERE delegation_id = ?",
+                (self.delegation,))
+        calls = []
+
+        class Target:
+            def answer_this(inner, *args, **more):
+                calls.append((args, more))
+
+            def stop_this(inner, *args):
+                raise AssertionError(f"active work was stopped: {args}")
+
+        hosting._answered_what_was_handed_here("bob", directory.where("bob"), Target())
+
+        [(_args, kwargs)] = calls
+        self.assertIsNone(kwargs.get("required_skill_names"))
+
     def test_a_later_target_provider_change_does_not_redirect_no_override_work(self):
         with records.writing(directory.records("ava")) as conn:
             conn.execute(
@@ -282,7 +326,7 @@ class StoppingWorkHandedHere(support.Isolated):
         calls = []
 
         class Target:
-            def answer_this(inner, *args):
+            def answer_this(inner, *args, **more):
                 calls.append(args)
 
             def stop_this(inner, *args):
@@ -302,7 +346,7 @@ class StoppingWorkHandedHere(support.Isolated):
         calls = []
 
         class Target:
-            def answer_this(inner, *args):
+            def answer_this(inner, *args, **more):
                 calls.append(args)
 
             def stop_this(inner, *args):
@@ -1136,7 +1180,8 @@ class WhatMovesADelegationsLatestMoment(support.Isolated):
             {"id", "delegation_id", "to_agent", "parent_conversation", "parent_turn",
              "answered_at", "stopped_at", "stop_asked_at", "created_at", "latest_at",
              "working_since", "requested_provider_name", "requested_model_name",
-             "requested_provider_alias", "provider_name", "provider_alias", "model_name"},
+             "requested_provider_alias", "provider_name", "provider_alias", "model_name",
+             "required_skill_names"},
             set(row.keys()))
 
 

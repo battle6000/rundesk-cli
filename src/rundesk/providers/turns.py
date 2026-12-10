@@ -58,7 +58,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
-from rundesk.agents import directory, records
+from rundesk.agents import directory, records, requiring
 from rundesk.channels import arriving
 from rundesk.core import paths
 from rundesk.providers import (
@@ -70,6 +70,9 @@ from rundesk.providers import (
     protocol,
     streaming,
     team,
+)
+from rundesk.providers import (
+    required_skills as skill_gate,
 )
 from rundesk.skills import grants
 from rundesk.teams import reconcile as team_reconcile
@@ -83,6 +86,16 @@ NotRunnable = adapters.NotRunnable
 SENT = "sent"
 INSTRUCTIONS = "instructions"
 ADMITTED = "admitted"
+#: Written once per admitted turn that named any required skill, standing or assignment — whether
+#: this turn ran or was refused before it began. What a refusal leaves behind that is durable and
+#: `rundesk turns`-visible, and what a granted turn leaves behind so its own admission is inspectable
+#: after the fact.
+REQUIRED_SKILLS = "required_skills"
+
+#: The name a required-skills directive is added under. Distinct from `REQUIRED_SKILLS` above on
+#: purpose — one names a turn record's kind, the other names an instruction layer's byte breakdown
+#: in `rundesk providers instructions`, and conflating the two would make one rename break the other.
+REQUIRED_SKILLS_ADDITION = "required-skills"
 
 #: The three kinds a turn counts for ever, taken from `kept` because the columns they move are its
 #: and a word spelled twice is two words that come to disagree.
@@ -130,6 +143,20 @@ class Busy(Exception):
     Named rather than answered as a boolean, because the two callers do different things with it: a
     gateway writes a line and carries on, and a person who typed `rundesk ask` is told to their face.
     """
+
+
+class _GateRefused(Exception):
+    """A required skill was missing or doctor-troubled. Carries the outcome its own evidence wrote.
+
+    Caught by `_held` and never past it — the caller of `run`/`run_if` sees an ordinary `Outcome`
+    with `turn_status` `failed`, exactly as it would for any other turn rundesk itself observed
+    going wrong. That is deliberate: every existing caller already knows how to report a failed
+    turn, so a refusal here needs no new handling anywhere it is not decided.
+    """
+
+    def __init__(self, outcome: "Outcome") -> None:
+        super().__init__(outcome.failure_message or "a required skill was not ready")
+        self.outcome = outcome
 
 
 class Request(NamedTuple):
@@ -185,6 +212,10 @@ class Request(NamedTuple):
     expected_provider_alias: Optional[str] = None
     #: The alias admitted with an explicit provider, or ``None`` for its implicit default.
     provider_alias: Optional[str] = None
+    #: Skill names this one turn's own assignment requires, beside whatever the agent standingly
+    #: requires. `ask --require-skill` at a terminal, or a delegation's own durable row on pickup —
+    #: never the agent's own configuration, which the gate reads for itself. Empty names nothing.
+    required_skills: Tuple[str, ...] = ()
 
 
 class Outcome(NamedTuple):
@@ -865,7 +896,13 @@ def _held(request: Request, held: int, watching, saying,
           admitted: Optional[Callable[[], None]] = None) -> Outcome:
     """One turn, with the conversation already claimed."""
     agent = request.agent
-    admitted_turn = _admit(request)
+    try:
+        admitted_turn = _admit(request)
+    except _GateRefused as refusal:
+        # **The turn row and its evidence are already written — `_admit` wrote them before this was
+        # raised.** Nothing here settles anything further: there is no brain to start, so this is
+        # simply the outcome that admission already decided and recorded.
+        return refusal.outcome
     (_settled, provider_name, provider_alias, account_home, settings, effective_model, can,
      teammates, skill_names, prompt, resume, began, turn) = admitted_turn
 
@@ -959,9 +996,31 @@ def _admit(request: Request) -> _TurnAdmission:
                         and request.access_mode != protocol.ACCESS_READ)
         teammates = team.for_agent(agent) if may_hand_off else ""
         skill_names = _skill_names(agent)
+        # **The union of two closed sources, never a third.** An agent's own standing declaration is
+        # read fresh off its own records here — the same row `may_hand_off` and every other admission
+        # fact came from — and this one turn's own assignment is whatever `request.required_skills`
+        # already carries, threaded in from `ask --require-skill` or a delegation's own durable row.
+        # Nothing here asks the caller to have appended anything; a caller that forgot to would
+        # otherwise leave its own required skills unenforced.
+        try:
+            standing_required = requiring.decoded(settled.get("required_skill_names"))
+        except requiring.Refused as why:
+            # **Cannot verify is not the same as nothing was required.** Nothing writes this column
+            # except `requiring.encoded`, so reaching this means the stored value itself cannot be
+            # trusted — and a gate that admitted on that is a gate a corrupted column could silently
+            # defeat, on the one column this whole feature exists to make load-bearing.
+            readiness = skill_gate.Readiness((skill_gate.Check(
+                "(standing required skills)", (skill_gate.STANDING,), False,
+                skill_gate.UNREADABLE, str(why)),))
+        else:
+            readiness = skill_gate.checked(agent, standing_required, request.required_skills)
+        additions = request.additions
+        directive = skill_gate.directive(readiness)
+        if directive:
+            additions = (*additions, (REQUIRED_SKILLS_ADDITION, directive))
         prompt = instructions.build(situation=request.situation,
                                     variables=_about(request, provider_name, skill_names),
-                                    additions=request.additions, team=teammates)
+                                    additions=additions, team=teammates)
         resume = (None if request.fresh else kept.get_session(
             agent, request.conversation, provider_name, provider_alias))
         if request.lifecycle_continuation:
@@ -1004,6 +1063,27 @@ def _admit(request: Request) -> _TurnAdmission:
             "instructions_sha256": prompt.sha256,
             "instructions_bytes": prompt.total_bytes,
         })
+        if readiness.checked:
+            # Written whether this turn is about to run or is about to be refused — the durable
+            # account of exactly what was checked, which source(s) named each one, and what `doctor`
+            # said, so an admission that passed is inspectable after the fact and not only one that
+            # failed.
+            kept.add_turn_record(agent, turn, REQUIRED_SKILLS, skill_gate.evidence(readiness))
+        if not readiness.ok:
+            # **Settled here, not left `working`.** No brain is ever reached for this turn, so
+            # nothing else would settle it — `_settled_whatever_happens` is never entered for a turn
+            # `_held` never reaches, and a row left `working` for ever is exactly the defect that
+            # context manager exists to prevent.
+            message = skill_gate.summary(readiness)
+            kept.finish_turn(agent, turn, kept.FAILED, {
+                "failure_code": protocol.REQUIRED_SKILL_NOT_READY,
+                "failure_message": message,
+            })
+            raise _GateRefused(Outcome(
+                turn=turn, turn_status=kept.FAILED,
+                failure_code=protocol.REQUIRED_SKILL_NOT_READY, failure_message=message,
+                provider_name=provider_name, provider_alias=provider_alias,
+                elapsed_seconds=time.monotonic() - began))
         return _TurnAdmission(
             settled, provider_name, provider_alias, account_home, settings, effective_model, can,
             teammates, skill_names, prompt, resume, began, turn)

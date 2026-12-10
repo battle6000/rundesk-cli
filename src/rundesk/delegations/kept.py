@@ -116,6 +116,13 @@ class Delegation(NamedTuple):
     provider_name: Optional[str]
     provider_alias: Optional[str]
     model_name: Optional[str]
+    #: The exact skill names `ask --require-skill` named for this one delegation, JSON-encoded the
+    #: same way `agents.requiring` encodes an agent's own standing list — `None` names nothing, which
+    #: is both the ordinary case and what a row written before this column existed reads as. This is
+    #: assignment-scoped provenance, kept apart from the agent's own standing declaration for the
+    #: same reason `requested_provider_name` is kept apart from `provider_name`: what was asked for
+    #: this one piece of work and what an agent always requires are two different facts.
+    required_skill_names: Optional[str]
 
 
 def made(agent: str, delegation_id: str, to_agent: str, parent_conversation: int,
@@ -125,7 +132,8 @@ def made(agent: str, delegation_id: str, to_agent: str, parent_conversation: int
          requested_model_name: Optional[str] = None,
          provider_name: Optional[str] = None,
          provider_alias: Optional[str] = None,
-         model_name: Optional[str] = None) -> None:
+         model_name: Optional[str] = None,
+         required_skill_names: Optional[str] = None) -> None:
     """Write down that this agent has handed work over. In the **delegator's** own store.
 
     The table refuses a missing `to_agent` too, and the guard here is deliberate rather than
@@ -142,11 +150,11 @@ def made(agent: str, delegation_id: str, to_agent: str, parent_conversation: int
                 f"INSERT INTO {TABLE} (delegation_id, to_agent,"
                 " parent_conversation, parent_turn, created_at, latest_at, working_since,"
                 " requested_provider_name, requested_provider_alias, requested_model_name,"
-                " provider_name, provider_alias, model_name)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " provider_name, provider_alias, model_name, required_skill_names)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (delegation_id, to_agent, parent_conversation, parent_turn, at, at, at,
                  requested_provider_name, requested_provider_alias, requested_model_name,
-                 provider_name, provider_alias, model_name))
+                 provider_name, provider_alias, model_name, required_skill_names))
         except sqlite3.IntegrityError as why:
             raise Refused(f"{delegation_id} could not be written down: {why}") from why
 
@@ -331,7 +339,10 @@ def _read(row: Any) -> Delegation:
         requested_provider_alias=row["requested_provider_alias"],
         requested_model_name=row["requested_model_name"],
         provider_name=row["provider_name"], provider_alias=row["provider_alias"],
-        model_name=row["model_name"])
+        model_name=row["model_name"],
+        # A row `made` wrote before this column existed reads back `NULL` here, the same as one
+        # that named nothing — `0015` adds the column and invents no history for what came before it.
+        required_skill_names=row["required_skill_names"])
 
 
 def _asked(conn: sqlite3.Connection, agent: str, sql: str,

@@ -26,6 +26,22 @@ The conversation the work happens in is found by a key that is **constructed, ne
 would be a second source of truth, and it would point into a database this one may not follow it
 into.
 
+## What was asked stays apart from the target's own configuration
+
+`ask --require-skill <name>`, repeatable, names skills this **one assignment** requires — a
+`delegations.required_skill_names` column on the delegator's own row, the same requested-vs-standing
+separation `provider_name`/`model_name` already keep for a scoped provider or model. It is never
+written onto the target agent's own `config.required_skill_names`, which is that agent's own
+standing declaration (`rundesk skills require`/`unrequire`) and applies to every turn it is ever
+admitted for, delegated or not.
+
+The row's own assignment survives pickup and an `asked resume` unchanged: `hosting` reads it straight
+off the same row a live gateway or a replacement one both find work through, and hands it to the
+admission gate exactly as it hands the row's own scoped provider and model. A row an older release
+wrote has no such column — read back as nothing required, never as history nobody asked for.
+[`skills.md`](./skills.md#a-required-skill-gates-admission-and-doctors-own-verdicts-stay-informational)
+says what the gate does with it.
+
 ## Two sweeps that never touch the same row
 
 A gateway hosts three things. Delegation is the third, beside channels and schedules.

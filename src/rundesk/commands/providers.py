@@ -21,7 +21,7 @@ to `providers.instructions`.
 
 import argparse
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from rundesk.agents import directory, records
 from rundesk.channels import arriving
@@ -36,6 +36,7 @@ from rundesk.providers import (
     instructions,
     kept,
     protocol,
+    required_skills,
     team,
     turns,
 )
@@ -334,21 +335,60 @@ def _what_a_turn_was_sent(agent: str, turn: int, only_layers: bool) -> int:
 
     So a match prints the prompt, and a mismatch says so plainly rather than showing today's words
     as though they were the ones that turn was sent.
+
+    **A turn the required-skill gate refused was never sent anywhere.** `_admit` composes and
+    fingerprints its prompt before it decides whether the turn may run, so a refused row carries a
+    real `instructions_sha256` the same as an admitted one — but nothing was ever "sent" or "run" on
+    it, and saying either would claim a brain saw words that a brain never did. The wording below is
+    read off the turn's own `failure_code` rather than assumed, so it never claims more than this
+    release can prove either way.
     """
     row = kept.get_turn(agent, turn)
+    additions = _required_skill_addition_that_turn_saw(agent, turn)
     built = instructions.build(situation=_the_situation_it_ran_in(agent, row),
                                variables=_as_that_turn_saw_it(agent, row),
-                               team=_team_that_turn_saw(agent, turn))
+                               team=_team_that_turn_saw(agent, turn),
+                               additions=additions)
+    never_ran = row["failure_code"] == protocol.REQUIRED_SKILL_NOT_READY
     print(f"turn {turn}, {row['created_at']}")
     if built.sha256 != row["instructions_sha256"]:
+        composed_when = ("the ones composed when this turn was refused" if never_ran
+                         else "the ones that turn was sent")
         print(f"\nthis release composes a different prompt for these inputs "
               f"({built.sha256[:12]} against the recorded {(row['instructions_sha256'] or '')[:12]}"
               f", {built.total_bytes} bytes against {row['instructions_bytes']}) — what is below is "
-              f"today's words and not the ones that turn was sent")
+              f"today's words and not {composed_when}")
         print()
         return _shown(built, only_layers)
-    print(f"unchanged since it ran, {row['instructions_sha256'][:12]}\n")
+    settled_as = ("composed at admission and never sent — this turn was refused before a brain ran"
+                  if never_ran else "unchanged since it ran")
+    print(f"{settled_as}, {row['instructions_sha256'][:12]}\n")
     return _shown(built, only_layers)
+
+
+def _required_skill_addition_that_turn_saw(agent: str, turn: int) -> Tuple[Tuple[str, str], ...]:
+    """The exact required-skill directive that turn's own admission added, recomposed from its own
+    durable evidence rather than from today's configuration — which may since have changed, and
+    which a delegation's own assignment never lived in at all.
+
+    Reads the ordered name list straight off the turn's `REQUIRED_SKILLS` record and rebuilds the
+    identical instruction `required_skills.directive` would have composed for those exact names, in
+    that exact order — provenance (which source named each one) is in the record too, but the
+    directive text itself is names alone, so only the names are needed to reproduce it byte for
+    byte. A turn with no such record — nothing was required, or it predates this release — recomposes
+    no addition, which is `additions=()`, the same as `instructions.build` already defaults to.
+    """
+    for record in kept.list_turn_records(agent, turn):
+        if record["record_type"] != turns.REQUIRED_SKILLS:
+            continue
+        try:
+            event = json.loads(record["event_data"])
+            names = tuple(one["name"] for one in event["required_skills"])
+        except (TypeError, ValueError, KeyError):
+            break
+        directive = required_skills.directive_from_names(names)
+        return ((turns.REQUIRED_SKILLS_ADDITION, directive),) if directive else ()
+    return ()
 
 
 def _the_situation_it_ran_in(agent: str, row: Dict[str, Any]) -> str:

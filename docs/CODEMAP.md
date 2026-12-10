@@ -33,9 +33,9 @@ bridge.
 |---|---|---|
 | `core/` | 5 | locations, configuration, durable values, sealed secrets, OAuth |
 | `lifecycle/` | 6 | this program copy on a machine: releases, install, update, removal, backups, migrations |
-| `agents/` | 5 | agent identity, home, records, and the per-agent store |
+| `agents/` | 6 | agent identity, home, records, and the per-agent store |
 | `gateways/` | 6 | the hosting process and its `launchd` job |
-| `providers/` | 11 | turns, continuations, and the provider-adapter boundary |
+| `providers/` | 12 | turns, continuations, and the provider-adapter boundary |
 | `channels/` | 7 | conversations, authorization, and the channel-adapter boundary |
 | `schedules/` | 4 | recurring and one-time work, and the claim that runs it once |
 | `delegations/` | 3 | one agent's ask of another, and the answer it returns |
@@ -48,11 +48,12 @@ bridge.
 Flat, concrete, and product-agnostic. Imports only the standard library and its own siblings, carries
 no product terms, and keeps an accurate table in its `__init__.py`.
 
-## Migrations (src/rundesk/agents/steps/ — 14; src/rundesk/lifecycle/steps/ — 0)
+## Migrations (src/rundesk/agents/steps/ — 15; src/rundesk/lifecycle/steps/ — 0)
 
 Numbered, discovered, and **immutable once shipped** — never renumbered, renamed, or edited. The
 agent steps run from `0001_the_records_an_agent_keeps` to
-`0014_where_one_schedule_reports`. The lifecycle registry exists and holds no shipped step yet.
+`0015_the_skills_a_turn_may_not_begin_without`. The lifecycle registry exists and holds no shipped
+step yet.
 
 ## Adapters (src/ — 6)
 
@@ -72,7 +73,7 @@ runs itself as `upload`, because a file has a deadline and only a process can be
 | `src/skills/` | the bundled `rundesk` catalog: `manifest.json` and 4 packages — `delegating-work`, `managing-github`, `managing-rundesk`, `writing-skills` |
 | `src/templates/` | the agent home: an `AGENTS.md`/`CLAUDE.md` pair placed from one source, `MEMORY.md`, and purpose-named area templates for plans, research, retros, scripts, and tasks |
 
-## Tests (tests/ — 88 suites, 3 support modules)
+## Tests (tests/ — 93 suites, 3 support modules)
 
 Directly runnable `unittest` suites. `tests/support.py` gives every case a temporary root, asserts
 that Rundesk resolved that root before the case runs, and points the proxy variables at a closed port
@@ -89,7 +90,7 @@ agent-guide heading contract, and the repository template digests.
 ## Documentation (docs/)
 
 Three files at the root — `README.md`, `BRIEF.md`, `CODEMAP.md` — and every other page in a home:
-`api/` (10 pages), `concepts/` (12), `guides/` (8), `extending/` (3), `requirements/` (12),
+`api/` (10 pages), `concepts/` (12), `guides/` (8), `extending/` (3), `requirements/` (13),
 `research/` (33), plus `assets/`. Each home carries its own index.
 
 ## Repository configuration (root)
