@@ -580,6 +580,8 @@ class Attachment:
     def __init__(self, filename: str, size: int, writes: Optional[bytes] = None,
                  raises: Optional[Exception] = None) -> None:
         self.filename = filename
+        self.url = f"https://cdn.discordapp.com/attachments/1180/9/{filename}"
+        self.content_type = None
         self.size = size
         self.writes = b"x" * size if writes is None else writes
         self.raises = raises
@@ -868,6 +870,9 @@ class WhatIsBroughtIn(Records):
         """What `_brought` reports for one message carrying these."""
         message = Message(8841, DMChannel(1180), self.asker, "here you go")
         message.attachments = list(attachments)
+        session = adapter.the_session(self.client)
+        for one in attachments:
+            session.answers(one.url, Answering(blob=one.writes, raises=one.raises))
         got: List[Any] = []
 
         async def doing(reaching: Any) -> None:
@@ -888,6 +893,25 @@ class WhatIsBroughtIn(Records):
         self.assertEqual(1, len(got))
         self.assertEqual(8, got[0]["bytes"])
         self.assertEqual("report.csv", got[0]["name"])
+
+    def test_an_incoming_jpeg_uses_the_same_http_length_as_fetch(self):
+        image = Attachment("photo.jpg", 30, writes=b"synthetic jpeg")
+        image.content_type = "image/jpeg"
+        session = adapter.the_session(self.client)
+        session.answers(image.url, Answering(blob=image.writes, headers={
+            "Content-Type": "image/jpeg", "Content-Length": str(len(image.writes))}))
+        got = self.brought(image)
+        self.assertEqual(len(image.writes), got[0]["bytes"])
+        self.assertEqual(image.writes, Path(got[0]["at"]).read_bytes())
+        self.assertEqual({}, session.calls[0]["headers"])
+
+    def test_an_incoming_jpeg_with_a_short_body_is_dropped(self):
+        image = Attachment("photo.jpg", 8, writes=b"12345678")
+        image.content_type = "image/jpeg"
+        adapter.the_session(self.client).answers(image.url, Answering(blob=image.writes, headers={
+            "Content-Type": "image/jpeg", "Content-Length": "12"}))
+        self.assertEqual([], self.brought(image))
+        self.assertEqual([], self.staged())
 
     def test_a_download_cut_off_part_way_is_dropped_and_never_reported(self):
         """**The whole of why the truncation guard could not fire**, and the case that proves it.
@@ -3280,6 +3304,117 @@ class WhatFetchBringsBack(Bounded):
         self.assertEqual([{"at": said["attachments"][0]["at"], "name": "notes.txt"}],
                          said["attachments"])
         self.assertEqual(5, Path(said["attachments"][0]["at"]).stat().st_size)
+
+    def test_a_complete_jpeg_uses_the_http_length_instead_of_message_metadata(self) -> None:
+        # Synthetic bytes; the platform may serve a different complete representation.
+        body = b"\xff\xd8synthetic jpeg\xff\xd9"
+        one = self.a_file(name="photo.jpg", size=len(body) + 19)
+        one["content_type"] = "image/jpeg"
+        one["proxy_url"] = "https://media.discordapp.net/not-the-source"
+        self.a_message_with(one)
+        self.session.answers("cdn.discordapp.com", Answering(blob=body, headers={
+            "Content-Type": "image/jpeg", "Content-Length": str(len(body))}))
+        said = self.fetched()
+        self.assertEqual("", said["partial"])
+        self.assertEqual(len(body), said["attachments"][0]["bytes"])
+        self.assertEqual(body, Path(said["attachments"][0]["at"]).read_bytes())
+        self.assertEqual(self.GOOD, self.session.calls[1]["url"])
+        self.assertNotIn("Authorization", self.session.calls[1]["headers"])
+
+    def test_a_jpeg_cut_short_is_rejected_even_if_it_matches_message_metadata(self) -> None:
+        one = self.a_file(name="photo.jpg", size=8)
+        one["content_type"] = "image/jpeg"
+        self.a_message_with(one)
+        self.session.answers("cdn.discordapp.com", Answering(blob=b"12345678", headers={
+            "Content-Type": "image/jpeg", "Content-Length": "12"}))
+        said = self.fetched()
+        self.assertEqual([], said["attachments"])
+        self.assertIn("not the whole", said["partial"])
+        self.assertEqual([], [one for one in self.home.rglob("*") if one.is_file()])
+
+    def test_a_partial_http_response_is_rejected_even_at_the_message_length(self) -> None:
+        one = self.a_file(name="photo.jpg", size=8)
+        one["content_type"] = "image/jpeg"
+        self.a_message_with(one)
+        self.session.answers("cdn.discordapp.com", Answering(status=206, blob=b"12345678",
+            headers={"Content-Type": "image/jpeg", "Content-Length": "8",
+                     "Content-Range": "bytes 0-7/12"}))
+        self.assertEqual([], self.fetched()["attachments"])
+
+    def test_only_a_full_unencoded_jpeg_with_a_valid_length_can_override_metadata(self) -> None:
+        for headers, content_type in (
+            ({"Content-Type": "image/jpeg"}, "image/jpeg"),
+            ({"Content-Type": "image/jpeg", "Content-Length": "0"}, "image/jpeg"),
+            ({"Content-Type": "image/jpeg", "Content-Length": "-1"}, "image/jpeg"),
+            ({"Content-Type": "image/jpeg", "Content-Length": "broken"}, "image/jpeg"),
+            ({"Content-Type": "text/html", "Content-Length": "8"}, "image/jpeg"),
+            ({"Content-Type": "image/jpeg", "Content-Length": "8"}, "application/pdf"),
+            ({"Content-Type": "image/jpeg", "Content-Length": "8"}, None),
+            ({"Content-Type": "image/jpeg", "Content-Length": "8",
+              "Content-Encoding": "gzip"}, "image/jpeg"),
+            ({"Content-Type": "image/jpeg", "Content-Length": "8",
+              "Content-Range": "bytes 0-7/12"}, "image/jpeg"),
+        ):
+            with self.subTest(headers=headers, content_type=content_type):
+                self.session = Session()
+                Client.next_session = self.session
+                one = self.a_file(name="photo.jpg", size=12)
+                one["content_type"] = content_type
+                self.a_message_with(one)
+                self.session.answers("cdn.discordapp.com", Answering(blob=b"12345678",
+                                                                     headers=headers))
+                self.assertEqual([], self.fetched()["attachments"])
+                self.assertEqual([], [one for one in self.home.rglob("*") if one.is_file()])
+
+    def test_an_oversized_http_jpeg_is_refused_before_reading(self) -> None:
+        one = self.a_file(name="photo.jpg", size=8)
+        one["content_type"] = "image/jpeg"
+        self.a_message_with(one)
+        response = Answering(blob=b"12345678", headers={"Content-Type": "image/jpeg",
+                            "Content-Length": str(adapter.BROUGHT_BYTES + 1)})
+        self.session.answers("cdn.discordapp.com", response)
+        self.assertEqual([], self.fetched()["attachments"])
+        self.assertEqual(0, response.content.reads)
+
+    def test_a_jpeg_larger_than_metadata_still_checks_the_http_length(self) -> None:
+        one = self.a_file(name="photo.jpg", size=4)
+        one["content_type"] = "image/jpeg"
+        self.a_message_with(one)
+        self.session.answers("cdn.discordapp.com", Answering(blob=b"12345678", headers={
+            "Content-Type": "image/jpeg", "Content-Length": "8"}))
+        with mock.patch.object(adapter, "BROUGHT_BYTES", 8):
+            self.assertEqual(8, self.fetched()["attachments"][0]["bytes"])
+
+    def test_a_stream_that_exceeds_its_http_length_cannot_exceed_the_disk_bound(self) -> None:
+        one = self.a_file(name="photo.jpg", size=4)
+        one["content_type"] = "image/jpeg"
+        self.a_message_with(one)
+        self.session.answers("cdn.discordapp.com", Answering(blob=b"123456789", headers={
+            "Content-Type": "image/jpeg", "Content-Length": "8"}))
+        with mock.patch.object(adapter, "BROUGHT_BYTES", 8):
+            said = self.fetched()
+        self.assertEqual([], said["attachments"])
+        self.assertIn("past the 8 bytes", said["partial"])
+        self.assertEqual([], [one for one in self.home.rglob("*") if one.is_file()])
+
+    def test_a_transport_error_after_a_chunk_is_not_a_complete_jpeg(self) -> None:
+        one = self.a_file(name="photo.jpg", size=8)
+        one["content_type"] = "image/jpeg"
+        self.a_message_with(one)
+        self.session.answers("cdn.discordapp.com", Answering(blob=b"12345678", headers={
+            "Content-Type": "image/jpeg", "Content-Length": "8"}))
+        read = Reading.read
+
+        async def cut_off(reader: Reading, most: int) -> bytes:
+            if reader.reads:
+                raise OSError("incomplete HTTP payload")
+            return await read(reader, most)
+
+        with mock.patch.object(Reading, "read", cut_off):
+            said = self.fetched()
+        self.assertEqual([], said["attachments"])
+        self.assertIn("incomplete HTTP payload", said["partial"])
+        self.assertEqual([], [one for one in self.home.rglob("*") if one.is_file()])
 
     def test_a_declared_size_travels_exactly_as_declared(self) -> None:
         self.a_message_with(self.a_file(size=8))

@@ -335,6 +335,9 @@ would answer a different question from the one that was typed.
 directory, under the message it came from, owned by Rundesk and swept with the rest of that day after
 sixty days. There is no second place for it. Up to ten files of 32 MiB each, and a file whose bytes do
 not match what the platform declared is refused by name while the others still come.
+For Discord JPEGs, a full unencoded HTTP 200 response with matching `image/jpeg` MIME type may
+declare its own `Content-Length`; that is the length validated and reported instead of the message
+metadata's size. Partial responses and incomplete bodies are refused.
 
 ## turns
 

@@ -1217,8 +1217,9 @@ async def a_landing(into: Path, nth: int, name: str, declared: int, bringing) ->
     **What the platform said, not what this measured.** Rundesk checks the declared size against the
     file it lands, and a number taken from this program's own `stat()` makes that check compare
     rundesk's measurement with rundesk's measurement — it agreed always, and a documented guarantee
-    had no way to fire. Left out entirely where Discord declared nothing, because said-nothing and
-    said-zero are different answers and `files.landed` reads an absent one as the first.
+    had no way to fire. For a JPEG the downloader may return the complete HTTP representation's
+    declared length instead of the message metadata's length. Neither is measured from the file.
+    Left out where neither source declared a size.
 
     **Nothing is left behind on the way out.** A path this never reports is a path rundesk never
     hears of, so `files.landed` — which removes every staged file it is told about, taken or refused
@@ -1236,7 +1237,9 @@ async def a_landing(into: Path, nth: int, name: str, declared: int, bringing) ->
     at = into / str(nth)
     try:
         into.mkdir(parents=True, exist_ok=True)
-        await bringing(at)
+        response_bytes = await bringing(at)
+        if response_bytes is not None:
+            declared = response_bytes
         fetched = at.stat().st_size
         if fetched > BROUGHT_BYTES:
             raise Refused(f"it arrived as {fetched} bytes, past the {BROUGHT_BYTES} one "
@@ -1826,7 +1829,9 @@ class Reaching:
             # ones rather than a second copy of them that drifted.
             try:
                 brought.append(
-                    await a_landing(into, nth, one.filename, int(one.size or 0), one.save))
+                    await a_landing(into, nth, one.filename, int(one.size or 0),
+                                    _downloading(Looking(the_session(self.client), {}), one.url,
+                                                 one.content_type)))
             except Refused as why:
                 # A file that could not be fetched is a line and never a refused message: the rest
                 # of what somebody sent is still worth carrying.
@@ -3298,7 +3303,7 @@ def _already_stale(url: str) -> str:
             "fetched again, which is the one thing fetching it again is meant to prevent")
 
 
-def _downloading(looking: Looking, url: str):
+def _downloading(looking: Looking, url: str, content_type: Optional[str] = None):
     """How one file's bytes arrive, for `a_landing` to land them.
 
     **The credential does not go with it.** A CDN link carries its own signature in its query
@@ -3315,13 +3320,25 @@ def _downloading(looking: Looking, url: str):
     the other half of the bargain — a host answering with more than one message may bring in cannot
     spend this machine's memory before the landing gets a chance to refuse it.
     """
-    async def bringing(at: Path) -> None:
+    # A complete JPEG served by the CDN can have a different length from message metadata.
+    # Only an unencoded, full response of the same MIME type can supply an independent length.
+    async def bringing(at: Path) -> Optional[int]:
         held: List[bytes] = []
         got = 0
         async with looking.session.request("GET", url, headers={}) as answer:
             status = int(getattr(answer, "status", 0) or 0)
-            if status >= 400:
-                raise Refused(f"Discord's file host answered HTTP {status}")
+            if status != 200 or answer.headers.get("Content-Range"):
+                raise Refused(f"Discord's file host did not send a whole file (HTTP {status})")
+            response_bytes = None
+            length = answer.headers.get("Content-Length", "")
+            if (content_type == "image/jpeg"
+                    and answer.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                    == content_type
+                    and answer.headers.get("Content-Encoding", "identity").lower() == "identity"
+                    and re.fullmatch(r"[0-9]+", length) and int(length) > 0):
+                response_bytes = int(length)
+                if response_bytes > BROUGHT_BYTES:
+                    raise Refused(f"it is past the {BROUGHT_BYTES} bytes one message may bring in")
             while True:
                 block = await answer.content.read(A_DOWNLOAD_BLOCK)
                 if not block:
@@ -3331,6 +3348,7 @@ def _downloading(looking: Looking, url: str):
                     raise Refused(f"it is past the {BROUGHT_BYTES} bytes one message may bring in")
                 held.append(block)
         at.write_bytes(b"".join(held))
+        return response_bytes
     return bringing
 
 
@@ -3417,7 +3435,8 @@ async def _brought_again(looking: Looking, home: str, which: str, message: Dict[
             continue
         try:
             brought.append(await a_landing(into, nth, name, declared,
-                                           _downloading(looking, str(one["url"]))))
+                                           _downloading(looking, str(one["url"]),
+                                                        one.get("content_type"))))
         except Refused as why:
             stopped.append(str(why))
     if len(attachments) > BROUGHT_MOST:

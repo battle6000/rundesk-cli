@@ -170,7 +170,11 @@ its own directory, says where it put each one, and Rundesk takes it from there.
 
 **A download that succeeded is not a file that arrived.** The staged path must stand inside that
 channel's own directory, be an ordinary file rather than a link or a device, and hold exactly as many
-bytes as the platform said it would.
+bytes as the platform said it would. For Discord JPEGs, the source CDN can serve a complete
+representation whose length differs from message metadata. Both incoming messages and `--fetch`
+use the HTTP `Content-Length` only for a full, unencoded HTTP 200 response whose MIME type matches
+`image/jpeg` in the attachment metadata. Otherwise the message length remains authoritative.
+Partial responses are refused; stream errors and size limits still apply.
 
 **A name from a platform is a stranger's text.** Anything outside letters, digits and `-_.` goes, so
 traversal is not something to defend against: a name with no separators cannot reach out of the
