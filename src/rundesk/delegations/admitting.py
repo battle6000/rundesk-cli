@@ -154,12 +154,17 @@ def admitted(asking: Asking, delegation_id: str, to_agent: str,
              requested_model_name: Optional[str] = None,
              provider_name: Optional[str] = None,
              provider_alias: Optional[str] = None,
-             model_name: Optional[str] = None) -> None:
+             model_name: Optional[str] = None,
+             required_skill_names: Optional[str] = None) -> None:
     """Write the delegation down, in the **asking** agent's own store.
 
     Called only after `refusal` answered nothing, and it does not check again: two places deciding
     whether something is allowed is two places that can come to disagree, and the one that runs
     second is the one nobody reads.
+
+    `required_skill_names` is already the stable JSON `agents.requiring.encoded` gives it — this
+    module has no opinion on what a required skill is, only that whatever the caller asked for
+    reaches the row unchanged, exactly as every other requested value here does.
     """
     if not asking.agent or not asking.run:
         raise Refused("a delegation is written down by a turn, and this is not one")
@@ -168,4 +173,5 @@ def admitted(asking: Asking, delegation_id: str, to_agent: str,
         requested_provider_name=requested_provider_name,
         requested_provider_alias=requested_provider_alias,
         requested_model_name=requested_model_name,
-        provider_name=provider_name, provider_alias=provider_alias, model_name=model_name)
+        provider_name=provider_name, provider_alias=provider_alias, model_name=model_name,
+        required_skill_names=required_skill_names)

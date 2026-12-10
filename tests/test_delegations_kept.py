@@ -96,6 +96,18 @@ class WritingOneDown(TwoAgents):
                          (one.requested_provider_name, one.requested_model_name,
                           one.provider_name, one.model_name))
 
+    def test_required_skill_names_round_trips(self):
+        kept.made(
+            "ava", "del-1-aaaa", "bob", self.conversation, self.turn,
+            required_skill_names='["writing-skills","managing-github"]')
+        one = kept.one("ava", "del-1-aaaa")
+        self.assertEqual('["writing-skills","managing-github"]', one.required_skill_names)
+
+    def test_no_require_skill_keeps_the_compatible_absent_assignment(self):
+        self.ava_delegates()
+        one = kept.one("ava", "del-1-aaaa")
+        self.assertIsNone(one.required_skill_names)
+
 
 class FindingWorkToDo(TwoAgents):
 
@@ -196,6 +208,19 @@ class WhenThePhaseOfWorkBegan(TwoAgents):
 
         one = kept.one("ava", "del-1-aaaa")
         self.assertEqual(("codex", "asked-model"), (one.provider_name, one.model_name))
+
+    def test_carrying_work_on_keeps_its_own_required_skill_names(self):
+        """`asked resume` reopens this exact row rather than writing a new one, so the assignment
+        `ask --require-skill` recorded survives it for free — nothing here has to carry it forward on
+        purpose, and this is what proves that nothing carries it away by accident either."""
+        kept.made(
+            "ava", "del-1-aaaa", "bob", self.conversation, self.turn,
+            required_skill_names='["writing-skills"]')
+        kept.answered("ava", "del-1-aaaa")
+        self.assertTrue(kept.reopened("ava", "del-1-aaaa"))
+
+        one = kept.one("ava", "del-1-aaaa")
+        self.assertEqual('["writing-skills"]', one.required_skill_names)
 
     def test_words_said_into_running_work_leave_the_phase_where_it_is(self):
         self.ava_delegates(now=self.moment(60))

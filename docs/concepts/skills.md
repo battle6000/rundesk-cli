@@ -124,3 +124,30 @@ install with no skills is not an install with a broken one.
 
 The verdicts, and why `PARTIAL` and `UNSEEN` exist, are in
 [`../api/skills.md`](../api/skills.md#skills-doctor).
+
+## A required skill gates admission, and doctor's own verdicts stay informational
+
+`doctor` reports; it never refuses a turn on its own. A **required skill** is the separate thing that
+does: a name an agent's own `rundesk skills require` declares standingly, or a single `ask
+--require-skill` names for one turn's own assignment. Before a turn ever reaches a brain, the
+admission gate — `providers.required_skills`, read alongside `providers.turns._admit` — asks only
+about the names actually required, whether each is held (`skills.grants.holding`) and doctor-ready
+(`skills.doctor.of`), and refuses the turn before it, durably, if one is not. An ordinary granted
+skill nobody required is never asked about here: its own `doctor` trouble stays exactly as
+informational as it always was. (The provider's own `--capabilities` probe runs earlier in admission
+regardless — this gate does not touch that, and stops only the turn's own conversation with a brain.)
+
+**Every declared or required name is validated through the same grammar a skill's own directory name
+answers to**, `skills.library.skill_trouble` — at `require`/`unrequire` and `ask --require-skill`
+alike, before anything is stored, and again by the gate on every admission, so a name that reached
+the column some other way still fails closed. `require` and `unrequire` also guard their whole
+read-decide-write with the install lock `_admit` itself takes, so a declaration racing another one,
+or a turn already reading the same agent's configuration, cannot see or cause a half-decided change.
+
+When every required name is ready, the gate adds one bounded instruction naming them to the composed
+prompt — never their `SKILL.md` bodies, which stays `instructions.md`'s own boundary
+(*"No skill descriptions or bodies"*). `rundesk providers instructions <agent> --turn <turn>`
+recomposes that exact directive from the turn's own durable evidence, for an admitted turn and a
+gate-refused one alike. [`../api/skills.md`](../api/skills.md) has the commands and a worked refusal;
+[`../requirements/required-skill-enforcement.md`](../requirements/required-skill-enforcement.md)
+is the contract.

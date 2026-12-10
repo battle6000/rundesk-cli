@@ -53,6 +53,18 @@ rundesk ask bob "audit the exporter retention policy and report what you find"
 The agent that asked carries on with its turn. When bob finishes, the answer is delivered into ava's
 conversation as an ordinary message, which wakes ava to review it.
 
+Add `--require-skill <name>`, repeatable, to make this one assignment refuse before bob's turn begins
+unless bob holds that skill, ready:
+
+```sh
+rundesk ask bob "audit the exporter retention policy" --require-skill writing-plans
+```
+
+That is scoped to this assignment alone — it is not a change to bob's own standing configuration.
+`rundesk skills require bob writing-plans` is the standing version, and applies to every turn bob is
+ever admitted for. [`../api/skills.md`](../api/skills.md#a-required-skill-gates-admission-and-a-grant-alone-never-does)
+says what a refusal looks like.
+
 ## 5. Watch and steer it
 
 ```sh

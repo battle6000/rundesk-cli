@@ -39,7 +39,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from rundesk import __version__
-from rundesk.agents import directory, records
+from rundesk.agents import directory, records, requiring
 from rundesk.channels import adapters as channels_adapters
 from rundesk.channels import arriving, delivery, hosting
 from rundesk.channels import kept as channels_kept
@@ -1070,11 +1070,12 @@ class OnADelegation(IntoAChannel):
     def answer_this(self, agent: str, conversation: int, delegation_id: str,
                     delegator: str, provider_name: Optional[str] = None,
                     model_name: Optional[str] = None,
-                    provider_alias: Optional[str] = None) -> None:
+                    provider_alias: Optional[str] = None,
+                    required_skill_names: Optional[str] = None) -> None:
         """Take the turn that answers another agent. The brief is already the conversation's."""
         threading.Thread(target=self._answered, name=f"delegation-{delegation_id}",
                          args=(agent, conversation, delegation_id, delegator,
-                               provider_name, model_name, provider_alias),
+                               provider_name, model_name, provider_alias, required_skill_names),
                          daemon=True).start()
 
     def stop_this(self, agent: str, conversation: int, delegation_id: str,
@@ -1161,7 +1162,8 @@ class OnADelegation(IntoAChannel):
     def _answered(self, agent: str, conversation: int, delegation_id: str,
                   delegator: str, provider_name: Optional[str],
                   model_name: Optional[str],
-                  provider_alias: Optional[str]) -> None:
+                  provider_alias: Optional[str],
+                  required_skill_names: Optional[str] = None) -> None:
         """One turn answering one delegation. **Never raises** — this is a thread, nobody is above.
 
         The read is inside the guard and not before it, which is the difference between a claim and
@@ -1170,6 +1172,11 @@ class OnADelegation(IntoAChannel):
         """
         try:
             body, message_ids = _delegated_prompt(agent, conversation, delegator)
+            # Decoded here, inside the same guard, for the reason `requiring.decoded` itself fails
+            # closed: a row `admitting.admitted` never wrote is not a shape this should meet, and a
+            # thread that let it raise past this point would die silently rather than through the
+            # same durable log every other delegation-read fault already reaches.
+            required = requiring.decoded(required_skill_names)
         except Exception as why:  # noqa: BLE001 — a thread, and nobody is above it
             _note(self._where, f"delegation {delegation_id} could not be read ({why})", logs.ERROR)
             return
@@ -1178,7 +1185,8 @@ class OnADelegation(IntoAChannel):
                    caller_agent=delegator, about=f"delegation {delegation_id}",
                    message_ids=message_ids, provider_name=provider_name,
                    provider_alias=provider_alias,
-                   model_name=model_name)
+                   model_name=model_name,
+                   required_skills=required)
 
     def _reviewed(self, agent: str, conversation: int, said: str, from_agent: str,
                   landed: arriving.Landed, admitted: turns.Admission) -> None:
@@ -1205,7 +1213,8 @@ class OnADelegation(IntoAChannel):
               schedule_id: Optional[int] = None, schedule_name: str = "",
               provider_name: Optional[str] = None,
               provider_alias: Optional[str] = None,
-              model_name: Optional[str] = None) -> bool:
+              model_name: Optional[str] = None,
+              required_skills: Tuple[str, ...] = ()) -> bool:
         """Start a turn, or say this into the one already running, or ask again in a moment.
 
         The same three answers `OnAChannel._answered` gives a person's message, and deliberately the
@@ -1266,7 +1275,7 @@ class OnADelegation(IntoAChannel):
                             schedule_id=schedule_id, schedule_name=schedule_name,
                             caller_agent=caller_agent, inbound_messages=message_ids,
                             provider_name=provider_name, provider_alias=provider_alias,
-                            model_name=model_name),
+                            model_name=model_name, required_skills=required_skills),
                             # A schedule still owes one final report, not its review activity.
                             watching=(watching.heard
                                       if watching and source == arriving.FROM_CHANNEL else None),

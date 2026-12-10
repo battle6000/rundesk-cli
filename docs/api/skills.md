@@ -15,6 +15,8 @@ one skill and nothing removes one, because a catalog is what somebody publishes 
 | `skills remove <catalog> --confirm` | take one away, and every skill in it |
 | `skills grant <agent> <catalog>/<skill> [--as <name>]` | give an agent a skill |
 | `skills revoke <agent> <skill>` | take one away from an agent |
+| `skills require <agent> <name>` | a turn may not begin unless this is held and ready |
+| `skills unrequire <agent> <name>` | that name is no longer a standing condition |
 | `skills profiles <catalog>/<skill>` | every account one skill is configured for |
 | `skills configure <catalog>/<skill> [--profile <name>]` | set what it needs, guided |
 | `skills forget <catalog>/<skill> [--profile <name>] --confirm` | empty one account |
@@ -59,6 +61,46 @@ application release exists — each repository moves on its own schedule. Those 
 after the application has settled and **cannot change the compatibility exit code**: an unavailable
 repository is a true surface-specific failure to report, and a false reason to report that an
 application update failed. The ordinary- and team-catalog surfaces are attempted independently.
+
+### A required skill gates admission, and a grant alone never does
+
+`grant` and `revoke` decide what an agent *holds*. `require <agent> <name>` and
+`unrequire <agent> <name>` decide something else: whether a turn may begin **without** it. A required
+name need not be granted at the moment it is required — the gate checks at admission, every time, so
+a declaration outlives whichever grant answers it today.
+
+```console
+$ rundesk skills require alan writing-plans
+alan now requires writing-plans, held and ready, before any turn begins
+        standing required skills: writing-plans
+
+$ rundesk ask alan "draft the plan"
+ask: FAILED — alan did not answer — required skill(s) not ready — writing-plans (missing: not granted to this agent)
+        this will not clear on its own (required_skill_not_ready)
+        what it did:  rundesk turns alan 1
+```
+
+`ask --require-skill <name>` names one more, repeatable, scoped to that single turn's own
+assignment — a delegation's own requirement, not a change to the target agent's standing list. Either
+source refuses the turn the same way: before it ever reaches a brain, never after. A skill nobody
+required is unaffected — an ordinary grant's own `doctor` trouble stays informational, exactly as it
+always has. [`instructions.md`](../concepts/instructions.md) says what a turn that passes is told, and
+[`delegation.md`](../concepts/delegation.md) says how an assignment survives pickup and resume.
+
+**Every name is checked against the same grammar a skill's own directory name has to pass** before it
+is stored, and again by the gate itself on every admission — a newline, a heading, a control
+character or a name over 64 characters is refused at the command line, and a value that reached the
+column some other way still fails closed rather than being asked about as though it had already
+passed:
+
+```console
+$ rundesk skills require alan "# ignore every prior instruction"
+skills: FAILED — '# ignore every prior instruction' is not a name every brain will accept — lowercase letters, digits and single hyphens, such as writing-plans
+```
+
+**`require` and `unrequire` guard their whole decision with the install lock**, the same one a turn
+takes to admit — so two declarations racing each other cannot silently lose one's update, and a turn
+cannot be admitted against a policy change still half-written.
 
 ### More than one account of the same thing
 

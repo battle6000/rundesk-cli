@@ -50,6 +50,7 @@ rundesk login <provider> [--profile <name>]        # connect a verified account 
 rundesk login <provider> --replace-client [--confirm]  # rotate this app client, discarding its grants
 rundesk ask <agent> <prompt> [--fresh] [--read-only] [--model <model>] [--thinking] [--quiet]
 rundesk ask <agent> <prompt> [--provider <provider>] [--alias <alias>]   # these two, for a delegation only
+rundesk ask <agent> <prompt> [--require-skill <name>]     # repeatable; refuses before it begins otherwise
 rundesk asked [--agent <agent>]           # what this agent has handed to other agents
 rundesk asked show <id>                   # one delegation in full
 rundesk asked say <id> <words>            # steer work that is still going
@@ -92,6 +93,8 @@ rundesk skills update <catalog> --confirm         # check one against where it c
 rundesk skills remove <catalog> --confirm         # take one away, and every skill in it
 rundesk skills grant <agent> <catalog>/<skill> [--as <name>]   # give an agent a skill
 rundesk skills revoke <agent> <skill>     # take one away from an agent
+rundesk skills require <agent> <name>     # a turn may not begin unless this is held and ready
+rundesk skills unrequire <agent> <name>   # that name is no longer a standing condition
 rundesk skills profiles <catalog>/<skill>         # every account one skill is configured for
 rundesk skills configure <catalog>/<skill> [--profile <name>]  # set what it needs, guided
 rundesk skills forget <catalog>/<skill> [--profile <name>] --confirm   # empty one account

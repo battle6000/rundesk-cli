@@ -138,12 +138,17 @@ class Answering:
     def answer_this(self, agent: str, conversation: int, delegation_id: str,
                     delegator: str, provider_name: Optional[str] = None,
                     model_name: Optional[str] = None,
-                    provider_alias: Optional[str] = None) -> None:
+                    provider_alias: Optional[str] = None,
+                    required_skill_names: Optional[str] = None) -> None:
         """Take a turn on a conversation another agent asked in. Never raises past the caller.
 
         `delegator` is who asked, and it is passed rather than looked up because the layer that
         names them is four sentences about who asked and where the answer goes — a turn that got
         this wrong would tell a brain `{caller_agent}` five times over.
+
+        `required_skill_names` is the delegation row's own assignment-scoped requirement, already
+        JSON-encoded exactly as `admitting.admitted` wrote it — passed straight through so a pickup,
+        and an `asked resume` that reopens the same row, admit the same turn against the same names.
         """
         raise NotImplementedError
 
@@ -343,10 +348,12 @@ def _answered_what_was_handed_here(name: str, where, answering: Answering) -> No
         try:
             if one.provider_alias is None:
                 answering.answer_this(name, conversation, one.delegation_id, delegator,
-                                      one.provider_name, one.model_name)
+                                      one.provider_name, one.model_name,
+                                      required_skill_names=one.required_skill_names)
             else:
                     answering.answer_this(name, conversation, one.delegation_id, delegator,
-                                      one.provider_name, one.model_name, one.provider_alias)
+                                      one.provider_name, one.model_name, one.provider_alias,
+                                      required_skill_names=one.required_skill_names)
         except Exception as why:  # noqa: BLE001 — see `looked`
             logs.note(where, f"delegation {one.delegation_id} could not be answered ({why})",
                       logs.ERROR)

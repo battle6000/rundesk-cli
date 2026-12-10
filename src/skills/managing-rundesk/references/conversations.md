@@ -14,6 +14,7 @@ tool records, and failure details.
 | `ask ... --model <model>` | Pass a provider-specific model name. |
 | `ask ... --thinking` | Show reasoning events as well as the answer. |
 | `ask ... --quiet` | Show only the final answer. |
+| `ask ... --require-skill <name>` | Repeatable. Refuse this one ask before it begins unless `<name>` is held and doctor-ready; see `skills.md`. |
 | `messages <agent> [--search <words>] [--channel <channel>] [--source <kind>] [--conversation <id>] [--since <YYYY-MM-DD>] [--limit <n>] [--full]` | Search message history. Filters compose; limit defaults to 20 and must be at least 1. |
 | `search <agent> <words...>` | Search every platform this agent has a channel on. |
 | `search ... --channel <channel>` | Only that channel. |

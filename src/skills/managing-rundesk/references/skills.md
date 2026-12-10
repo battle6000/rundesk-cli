@@ -19,6 +19,8 @@ selected skills visible to an agent; profiles configure the values a skill decla
 |---|---|
 | `skills grant <agent> <catalog/skill> [--as <name>]` | Present a skill to an agent, optionally under an alias. |
 | `skills revoke <agent> <skill>` | Remove one grant as it stands in that agent. |
+| `skills require <agent> <name>` | Make a turn refuse before it begins unless `<agent>` holds `<name>`, ready. |
+| `skills unrequire <agent> <name>` | Stop requiring `<name>` standingly. |
 | `skills profiles <catalog/skill>` | List configured accounts without revealing values. |
 | `skills configure <catalog/skill> [--profile <name>]` | Prompt at the terminal for the values that account needs. |
 | `skills forget <catalog/skill> [--profile <name>] [--confirm]` | Preview emptying one account; `--confirm` forgets it. |
@@ -103,6 +105,13 @@ skill can reach every profile configured for it.
 - `forget` empties values for only the selected skill account. It requires preview and `--confirm`.
 - `doctor` checks granted skills. A library skill that is not granted has no agent context to
   diagnose.
+- `require`/`unrequire` set a standing condition, not a grant. A required name need not be granted
+  yet — the admission gate checks whether it is held and doctor-ready every time a turn starts, and
+  refuses before any turn a required name is missing or troubled on. `ask --require-skill <name>`,
+  repeatable, names one more for a single turn's own assignment only. A skill nobody required is
+  unaffected: its own `doctor` trouble stays informational. Every name typed to either command is
+  checked against the same grammar a skill's own directory name has to pass — no newlines, headings,
+  control characters, or names over 64 characters — before it is stored.
 
 ## Create or publish skills
 

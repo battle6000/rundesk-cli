@@ -19,9 +19,9 @@ the same agent on a channel, with no coordination between the two.
 
 import argparse
 import sys
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, Tuple
 
-from rundesk.agents import delegating, directory, records
+from rundesk.agents import delegating, directory, records, requiring
 from rundesk.channels import arriving
 from rundesk.commands import Subcommands, failed
 from rundesk.core import paths
@@ -30,6 +30,7 @@ from rundesk.delegations import kept as delegations
 from rundesk.exits import OK
 from rundesk.gateways import standing
 from rundesk.providers import accounts, adapters, instructions, kept, protocol, turns
+from rundesk.skills import library
 from rundesk.utils import locking, terminal
 
 #: What a tool that did something is shown as. Its own name is the *brain's* word for it, and putting
@@ -63,6 +64,9 @@ def register(sub: Subcommands) -> None:
                         help="show what it is reasoning about as well as what it says")
     asking.add_argument("--quiet", action="store_true",
                         help="show only the answer")
+    asking.add_argument("--require-skill", metavar="<name>", action="append", default=[],
+                        dest="require_skill",
+                        help="refuse this turn before it begins unless held, ready — repeatable")
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
@@ -96,12 +100,18 @@ def cmd_ask(args: argparse.Namespace) -> int:
         # somebody else's agent from inside its own: no record, no guards, and nobody owed a review.
         # The previous build found that out by shipping it — every rule the feature is made of was
         # one command away from being bypassed.
-        return _handed_over(asking, agent, said, args.provider, args.model, args.alias)
+        return _handed_over(asking, agent, said, args.provider, args.model, args.alias,
+                            args.require_skill)
 
     if args.provider is not None:
         return _failed("--provider is scoped to work one agent delegates from inside its turn")
     if args.alias is not None:
         return _failed("--alias is scoped to an explicit provider on delegated work")
+
+    try:
+        required_skills = _validated_required_skills(args.require_skill)
+    except requiring.Refused as why:
+        return _failed(str(why))
 
     try:
         landed = arriving.asked_at_a_terminal(agent, said)
@@ -110,7 +120,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
             situation=instructions.USER_TO_AGENT,
             access_mode=protocol.ACCESS_READ if args.read_only else protocol.ACCESS_WORK,
             model_name=args.model, fresh=args.fresh,
-            source=arriving.FROM_TERMINAL, place=agent)
+            source=arriving.FROM_TERMINAL, place=agent,
+            required_skills=required_skills)
         shown = _Shown(args.thinking, args.quiet)
         got = turns.run(request, watching=shown.heard, saying=_typed())
     except turns.Busy as why:
@@ -125,7 +136,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
 def _handed_over(asking: admitting.Asking, to_agent: str, task: str,
                  provider_name: Optional[str] = None,
                  model_name: Optional[str] = None,
-                 provider_alias: Optional[str] = None) -> int:
+                 provider_alias: Optional[str] = None,
+                 require_skill: Optional[Tuple[str, ...]] = None) -> int:
     """One agent hands work to another, and this turn carries on without it.
 
     **Nothing waits.** The answer reaches the asking agent in a later turn, which is the whole shape
@@ -146,6 +158,11 @@ def _handed_over(asking: admitting.Asking, to_agent: str, task: str,
     the conversation to exist before it will start anything. A delegation nobody can see, resolve or
     stop, under a command that said it had failed.
     """
+    try:
+        required_skills = _validated_required_skills(require_skill or ())
+    except requiring.Refused as why:
+        return _failed(str(why), "nothing was handed over")
+
     try:
         with locking.only_one(paths.lock(), "this install"):
             target_trouble = directory.not_an_agent(to_agent)
@@ -190,7 +207,9 @@ def _handed_over(asking: admitting.Asking, to_agent: str, task: str,
                 requested_model_name=selection.requested_model_name,
                 provider_name=selection.provider_name,
                 provider_alias=selection.provider_alias,
-                model_name=selection.model_name)
+                model_name=selection.model_name,
+                required_skill_names=(requiring.encoded(required_skills)
+                                      if required_skills else None))
     except (accounts.Refused, adapters.NotRunnable, admitting.Refused, delegations.Refused,
             directory.Refused, kept.Refused,
             records.NotThere, records.Unreadable, locking.Stuck, OSError) as why:
@@ -297,6 +316,22 @@ def _lines_typed() -> Iterator[str]:
         said = line.strip()
         if said:
             yield said
+
+
+def _validated_required_skills(names) -> Tuple[str, ...]:
+    """Every `--require-skill` name, deduplicated — refused before anything is written if one of
+    them could never be a skill's own name.
+
+    Asked through the same grammar `skills.library.skill_trouble` gives a catalog's own skills, so a
+    newline-, heading- or control-character-shaped string typed here is refused at the command line
+    rather than reaching a delegation row or a durable turn — where a gate check would still fail it
+    closed, but only after the write it should never have earned.
+    """
+    for one in names:
+        trouble = library.skill_trouble(one)
+        if trouble:
+            raise requiring.Refused(trouble)
+    return requiring.added((), names)
 
 
 def _failed(why: str, *and_so: str) -> int:
