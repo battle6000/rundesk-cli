@@ -217,8 +217,13 @@ class ReachingThisInstallsOwnCommand(support.Isolated):
 
 class ValuesThatCouldNotBeRead(support.Isolated):
     def test_oauth_clients_and_grants_are_never_exported_to_a_provider_turn(self):
-        secrets.stated(oauth.STATE, '{"client_secret":"must-stay-inside-rundesk"}')
-        self.assertNotIn(oauth.STATE, environment.owners_own())
+        # Written through the broker's own transaction, because `stated` refuses a reserved name —
+        # which is the other half of the same guarantee and is proved in `test_oauth`.
+        secrets.changed(oauth.STATE, lambda _held: '{"client_secret":"must-stay-inside-rundesk"}')
+        secrets.stated("AN_ORDINARY_TOKEN", "handed to a turn")
+        given = environment.owners_own()
+        self.assertNotIn(oauth.STATE, given)
+        self.assertEqual("handed to a turn", given["AN_ORDINARY_TOKEN"])
 
     def test_one_that_was_deliberately_emptied_is_not_a_fault(self):
         """`secrets.Held` keeps never-placed, emptied and unreadable apart, and so does this."""

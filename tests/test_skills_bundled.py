@@ -201,7 +201,14 @@ class WhatAShippedSkillMayClaim(Bundled):
         self.assertIn('"$RUNDESK_COMMAND" login <provider> --profile work', reference)
         self.assertIn("profile selects an OAuth app/client", compact)
         self.assertIn("signed-in account", compact)
-        self.assertIn("sealed and excluded from provider turns", reference)
+        self.assertIn("--replace-client --confirm", compact)
+        self.assertIn("preview only", compact)
+        self.assertIn("authorized first and only then written", compact)
+        self.assertIn("excluded from every provider turn", compact)
+        # The claim has to stay honest: an agent already running code as the owner reads the same
+        # file off disk, and a reference that implied otherwise would be teaching a containment
+        # this product does not have.
+        self.assertIn("It is not a sandbox", compact)
 
     def test_managing_rundesk_chooses_the_narrowest_relevant_command(self):
         said = (self.skills / "managing-rundesk" / library.DECLARED).read_text(encoding="utf-8")

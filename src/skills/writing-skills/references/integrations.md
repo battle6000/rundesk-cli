@@ -56,12 +56,26 @@ When a catalog supplies an OAuth-backed integration, put `oauth-provider.json` b
 }
 ```
 
-Provider and capability IDs are lowercase hyphenated names. Endpoints must be HTTPS without embedded
-credentials or fragments. Base scopes establish a verified immutable subject and email; each
-capability maps to exactly the additional scope its integration needs. Authorization parameters may
-add provider-required string values but cannot override Rundesk's client, redirect, response, scope,
-state, or PKCE fields. Duplicate provider IDs, malformed definitions, insecure endpoints, unknown
-capabilities, redirects from credential endpoints, and descriptor drift are refused.
+Provider and capability IDs are lowercase hyphenated names. Endpoints must be HTTPS with no embedded
+credentials, **no query string, and no fragment** — Rundesk appends its own authorization parameters
+with a `?`, so an endpoint carrying a query is ambiguous and is refused rather than guessed at. Base
+scopes establish a verified immutable subject and email; each capability maps to exactly the
+additional scope its integration needs. Authorization parameters may add provider-required string
+values but cannot override Rundesk's client, redirect, response, scope, state, or PKCE fields.
+
+Everything is bounded: the file itself, each string in it, and how many scopes, parameters and
+capabilities it may declare. Duplicate provider IDs, malformed definitions, insecure endpoints,
+unknown capabilities, and redirects from credential endpoints are refused. A catalog holding a
+declaration that cannot be read is refused at install and update. After installation, one broken
+declaration no longer denies every other provider: it is reported by name when a lookup fails, while
+providers that still read correctly keep working. A provider ID declared by two installed skills is
+ambiguous and is refused for that ID alone.
+
+**Descriptor drift.** Rundesk fingerprints every declared field except `display_name`, and refuses
+an app profile whose declaration has moved until an owner reviews it and reconnects. Renaming a
+provider for readability is therefore free; changing an endpoint, an identity field, a base scope,
+an authorization parameter, the `client_secret` flag, or **any** capability mapping — including
+adding a new one — is drift and costs a reconnection. Batch capability additions accordingly.
 
 Owners run `"$RUNDESK_COMMAND" login <provider> [--profile <app-profile>]`; Rundesk prompts for
 missing app client values and seals clients and grants. `--profile` always selects an OAuth app;
@@ -76,10 +90,21 @@ An integration creates `socket.socketpair()`, inherits one end, and invokes one 
 ```
 
 Read a four-byte big-endian length then bounded version-1 JSON. Access success contains only a
-short-lived bearer token plus expiry, email, and subject. Never expose the inherited FD or token in
-stdout, stderr, argv, environment, logs, or skill files. Contract tests must use socket pairs and
-injected offline authorization/token boundaries; cover multiple accounts, unknown capability,
-malformed/duplicate declarations, consent identity mismatch, and concurrent scope extension.
+short-lived bearer token plus expiry, email, and subject. **Close your copy of the child end of the
+pair as soon as it has been inherited**, or a missing answer is indistinguishable from a slow one
+and only a deadline ends the wait; give the whole transaction — spawn, read, reap — one shared
+deadline. Never expose the inherited FD or token in stdout, stderr, argv, environment, logs, or
+skill files.
+
+A refusal is framed on the same socket as `{"version":1,"ok":false,"error":"…"}` before the command
+exits non-zero, so prefer the framed reason to whatever was printed. When Rundesk reports the stored
+authorization as revoked or expired it names the exact `rundesk login` to run; pass that through
+rather than rewriting it.
+
+Contract tests must use socket pairs and injected offline authorization/token boundaries; cover
+multiple accounts, unknown capability, malformed/duplicate declarations, consent identity mismatch,
+concurrent scope extension, a peer that never answers, and a token response whose `expires_in` is a
+boolean or an out-of-range value.
 
 ## Read values in a script
 

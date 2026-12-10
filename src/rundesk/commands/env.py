@@ -12,6 +12,12 @@ this product refuses those everywhere else it meets them.
 
 **Nothing here ever prints a whole value.** Not in the table, not in an error, not in a refusal that
 quotes what was typed. `secrets.hinted` is the only description of a value this command can produce.
+
+**One namespace is not this command's to touch.** `core.secrets.RESERVED` names the document the
+OAuth broker seals its app clients and refresh tokens into. `list` leaves it out, and the other
+three refuse it by name and say where its accounts are connected instead. That keeps rundesk's own
+grants out of a routine listing and out of the way of a mistyped `set` or `unset`; it is not a
+sandbox, and `core.secrets` says at length why it is not one.
 """
 
 import argparse
@@ -78,9 +84,14 @@ def _listed() -> int:
         print("        keep one with: rundesk env set <key>")
         return OK
 
+    shown = sorted(key for key in held if not secrets.reserved(key))
+    if not shown:
+        print(f"no values kept in {paths.secrets()}")
+        print("        keep one with: rundesk env set <key>")
+        return OK
+
     print(f"values in {paths.secrets()}")
-    as_table(("NAME", "VALUE"),
-             [(key, secrets.hinted(held[key])) for key in sorted(held)])
+    as_table(("NAME", "VALUE"), [(key, secrets.hinted(held[key])) for key in shown])
     return OK
 
 
@@ -95,6 +106,9 @@ def _checked(key: str) -> int:
     trouble = secrets.name_trouble(key)
     if trouble:
         return _failed(trouble)
+    if secrets.reserved(key):
+        return _failed(f"{key} is kept by rundesk itself, not handed to what it talks to — "
+                       "`rundesk login --help` says how its accounts are connected")
     try:
         held = secrets.kept()
     except secrets.Refused as why:
@@ -119,6 +133,10 @@ def _stated(key: str) -> int:
     trouble = secrets.name_trouble(key)
     if trouble:
         return _failed(trouble)
+    if secrets.reserved(key):
+        return _failed(f"{key} is kept by rundesk itself and cannot be set here — "
+                       "`rundesk login --help` says how its accounts are connected",
+                       "nothing was kept")
 
     said = typed(f"{key}: ")
     if said is None:
@@ -138,6 +156,10 @@ def _emptied(key: str) -> int:
     trouble = secrets.name_trouble(key)
     if trouble:
         return _failed(trouble)
+    if secrets.reserved(key):
+        return _failed(f"{key} is kept by rundesk itself and cannot be emptied here — "
+                       "`rundesk login --help` says how its accounts are connected",
+                       "nothing was changed")
     try:
         secrets.cleared(key)
     except (secrets.Refused, secrets.Stuck, OSError) as why:

@@ -29,7 +29,7 @@ what is set, and a variable added there is protected from the moment it lands, s
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
 
-from rundesk.core import adapters, config, oauth, paths, secrets
+from rundesk.core import adapters, config, paths, secrets
 
 #: Where a turn stands, and what stands beside it. The agent's own home, so the brain discovers the
 #: files it lives by because **they are in the directory it is in** — that is the whole mechanism,
@@ -265,14 +265,9 @@ def owners_own() -> Dict[str, str]:
     """
     given = {}
     for name, held in secrets.kept().items():
-        if held.value is not None and not _oauth_state(name):
+        if held.value is not None and not secrets.reserved(name):
             given[name] = held.value
     return given
-
-
-def _oauth_state(name: str) -> bool:
-    """Whether sealed clients and grants belong exclusively to the OAuth broker."""
-    return name == oauth.STATE
 
 
 def unreadable() -> list:

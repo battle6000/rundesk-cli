@@ -40,7 +40,8 @@ def cmd_oauth(args: argparse.Namespace, authorizing: Optional[oauth.Authorizing]
                 "ok": True, "access_token": held.token, "token_type": "Bearer",
                 "expires_at": held.expires_at, "email": held.email, "subject": held.subject,
             })
-    except (oauth.Refused, declarations.Refused, secrets.Refused, secrets.Stuck) as trouble:
+    except (oauth.Refused, declarations.Refused, secrets.Refused, secrets.Stuck,
+            OSError) as trouble:
         try:
             oauth.write_frame(args.response_fd, {"ok": False, "error": str(trouble)})
         except (oauth.Refused, OSError):

@@ -46,6 +46,7 @@ rundesk env check <key>                   # whether one is set
 rundesk env set <key>                     # keep one — typed, never passed as an argument
 rundesk env unset <key>                   # empty one, leaving the name
 rundesk login <provider> [--profile <name>]  # connect a verified account in the browser
+rundesk login <provider> --replace-client --confirm  # rotate that app client, discarding its grants
 rundesk skills                            # every skill this install has, and who holds which
 rundesk skills list [<agent>]             # with an agent: what it holds, and what that needs
 rundesk skills catalogs                   # every catalog, its version and where it came from
@@ -80,7 +81,10 @@ Integrations select an app with `--profile` and an account with `--email`. `_oau
 token and may extend consent for the same immutable account when its declared scope is missing.
 
 The response FD must be one end of an inherited anonymous local socket pair, never 0, 1, 2, a pipe,
-named socket, or regular file. A non-reading peer is refused after a bounded write deadline.
+named socket, or regular file. A non-reading peer is refused after a bounded write deadline, and a
+peer that never writes is refused after a bounded read deadline. **The spawning process must close
+its copy of the child end once it has been inherited**; while both ends are held open, an answer
+that never comes is indistinguishable from one that is merely slow, and only the deadline ends it.
 Each response is a four-byte unsigned big-endian length followed by at most 65,536 bytes of compact
 UTF-8 JSON. Version 1 account-list responses are
 `{"version":1,"ok":true,"accounts":["user@example.test"]}`. Access responses are
@@ -88,10 +92,62 @@ UTF-8 JSON. Version 1 account-list responses are
 Tokens never cross stdout, stderr, argv, environment variables, logs, or skill files.
 
 Use only a provider-supported Desktop/native app whose loopback policy permits Rundesk's temporary
-`http://127.0.0.1:<random-port>/<random-path>` callback. If consent is declined, times out, returns
-another account, or loses a concurrent extension race, no stale grant is written; retry. Descriptor
-drift is refused until reviewed and reconnected. Protect backups: their sealing key is stored beside
-the grants, so anyone holding a backup can open them.
+`http://127.0.0.1:<random-port>/<random-path>` callback. **Only a request on that exact random path
+carrying the exact `state` ends the wait**: a browser prefetch, a `/favicon.ico`, a port scan, a
+`POST`, or a callback with the wrong `state` is answered and forgotten, and none of them turns a
+login somebody is still completing into a decline or a timeout. If consent is declined, times out,
+returns another account, or loses a concurrent extension race, no stale grant is written; retry.
+
+A grant is written only into the app client it was issued to. If the client is replaced while a
+browser consent is open, the new grant is refused rather than stored against the wrong client, and
+an account left behind by an earlier client is refused rather than spent. Descriptor drift is
+refused until reviewed and reconnected — every declared field except `display_name` counts as drift,
+including an added capability.
+
+When a provider answers that the stored authorization is gone — an `invalid_grant` or
+`invalid_token` — Rundesk says so distinctly and names the exact `rundesk login <provider>
+[--profile <name>]` to run. Nothing is deleted on the strength of that answer. Any other failure,
+including an unreachable endpoint, is reported as a failure to complete the request and is worth
+retrying with the grant already held. A refresh token the provider rotates is kept, and only over
+the exact token that was spent, so a login that landed while the request was in flight is not
+rolled back.
+
+Protect backups: their sealing key is stored beside the grants, so anyone holding a backup can open
+them.
+
+### Replacing an app client
+
+`rundesk login <provider> --profile <name> --replace-client` is a preview and changes nothing. It
+names the provider, the app profile, and how many connected account grants replacing the client
+would discard, then refuses and tells you to repeat the command with `--confirm`. Nothing is
+prompted for and nothing is written until you do. `--confirm` on its own, without
+`--replace-client`, is refused rather than quietly ignored.
+
+With `--confirm`, Rundesk asks for the new client ID and — where the declaration requires one — its
+secret, neither of which is ever taken through `argv`. It then **authorizes the replacement first**
+and only writes anything once that new client has returned a complete, reusable, verified identity
+grant. If the browser step is declined, times out, or returns an incomplete grant, the existing
+client and every one of its account grants are left exactly as they were, byte for byte.
+
+On success the replacement is atomic and confined: **that one app profile** is rewritten to hold
+the new client and the single account that just authorized. Grants belonging to the old client are
+discarded, because they cannot be refreshed by a different client. Every other app profile of the
+same provider, and every other provider, is untouched.
+
+### The one name `rundesk env` will not touch
+
+`RUNDESK_OAUTH_STATE` holds the sealed OAuth app clients, their secrets, and every account's
+refresh token. `rundesk env list` leaves it out, and `env check`, `env set` and `env unset` refuse
+it by name; so do `skills configure` and the channel credential prompts, because all of them write
+through one place that refuses it. It is also excluded from the environment handed to a provider
+turn, which every other kept value is part of.
+
+**What that is worth, stated plainly.** It keeps the document out of routine provider environments,
+out of a listing somebody screenshots, and out of the way of a mistyped `env set` or `env unset`
+that would otherwise discard every connected account at once. It is **not** a sandbox. An agent
+already authorized to run code as the owner reads the sealed file and the key beside it off disk,
+exactly as `docs/providers.md` says of every other credential this install holds. The boundary is
+against routine distribution and accidental mutation, and rundesk does not claim more than that.
 
 ## Some flags are required by the verb rather than by argparse
 

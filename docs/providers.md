@@ -514,18 +514,24 @@ reaches a brain, because a name rundesk decides is a name an owner's value may n
 before was point an agent's own `rundesk` at a different install, which is the defect this closes.
 
 **A provider is handed every ordinary value this install keeps**, merged in after the above and
-**never over a name rundesk decided**. OAuth app client values and grants are the exception:
-they belong to the CLI broker, and only a short-lived access token crosses its anonymous socket.
-Everything else is not scoped per agent, and that is a decision rather than an oversight: a
+**never over a name rundesk decided**. `RUNDESK_OAUTH_STATE` is the one exception: the sealed OAuth
+app clients and refresh tokens belong to the CLI broker, and only a short-lived access token crosses
+its anonymous socket. That exclusion stops the document being *distributed* to every provider turn
+as a matter of routine; it is not a containment, for the reason the next paragraph gives about every
+other value. Everything else is not scoped per agent, and that is a decision rather than an
+oversight: a
 channel adapter names the secrets it may have because it is a program reaching one platform on the
 owner's behalf, while a brain running under `work` access already reads the owner's files and runs
 their shell. An allowlist in front of it would be a boundary that is not one — the brain could read
 the same values off disk a moment later — so rundesk says plainly what it does instead of implying a
 containment it cannot keep.
 
-What follows from that is worth being clear about: except for brokered OAuth values, **an
-agent's brain can see every credential this install holds**, including ones belonging to channels
-and to other providers. Run a brain you are willing to trust with them, and keep out of `rundesk
+What follows from that is worth being clear about: **an agent's brain can see every credential this
+install holds**, including ones belonging to channels and to other providers. The brokered OAuth
+document is not handed to a turn and is not reachable through `rundesk env`, which keeps it out of
+routine distribution and out of the way of a mistyped command — but a brain running under `work`
+access reads the sealed file and its key off disk like any other, so this is a smaller surface
+rather than a boundary. Run a brain you are willing to trust with them, and keep out of `rundesk
 env` anything you are not.
 
 ### The bounds

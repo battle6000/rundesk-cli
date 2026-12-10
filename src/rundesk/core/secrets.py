@@ -109,6 +109,25 @@ NAMED = re.compile(r"^[A-Z][A-Z0-9_]*$")
 #: this was being written and cost a suite to find.
 PROFILED_BY = "__"
 
+#: The one name this install keeps for itself, and the reason the public verbs refuse it.
+#:
+#: `core.oauth` seals a whole document — OAuth app clients, their secrets, and every account's
+#: refresh token — under this single name. Ordinary values are written through `stated` and
+#: `cleared` by `env set`, `env unset`, `skills configure` and `channels`; none of those may land
+#: on this one. A value written over it destroys every grant on the install at once, and a value
+#: read out of it is a refresh token. The broker writes it through `changed`, which is a
+#: transaction and not a verb anybody types.
+#:
+#: **Say plainly what this is and is not.** It keeps the document out of the environment handed to
+#: providers, out of `env list`, and out of the reach of the four `env` verbs, so a routine
+#: integration cannot distribute it and a mistyped name cannot overwrite or empty it. It is not a
+#: sandbox: an agent already authorized to run code as the owner reads the sealed file and the key
+#: beside it off disk, and rundesk does not pretend otherwise.
+RESERVED_OAUTH = "RUNDESK_OAUTH_STATE"
+
+#: Every name in that class, so one `in` answers the question everywhere it is asked.
+RESERVED = (RESERVED_OAUTH,)
+
 #: How much of a value is ever shown, at each end.
 SHOWN = 3
 
@@ -167,6 +186,16 @@ def name_trouble(key: str) -> str:
     return ""
 
 
+def reserved(key: str) -> bool:
+    """Whether this name belongs to rundesk itself rather than to what it talks to.
+
+    Asked by every public verb that lists, reads, writes or empties a value by name. Kept here
+    because this is the module that decides what a name may be at all, and a second copy of the
+    list beside a second verb is the copy that goes missing.
+    """
+    return key in RESERVED
+
+
 def profiled(key: str, profile: str) -> str:
     """The name `key` is kept under for `profile`, or the plain name when there is no profile.
 
@@ -218,10 +247,17 @@ def placed(key: str, at: Optional[Path] = None) -> bool:
 
 
 def stated(key: str, said: str, at: Optional[Path] = None) -> None:
-    """Keep a value under a name, replacing whatever was there."""
+    """Keep a value under a name, replacing whatever was there.
+
+    Refuses a `RESERVED` name whoever asked: this is the one write path `env set`, `skills
+    configure` and `channels` all reach, so the refusal belongs here rather than three times over.
+    """
     trouble = name_trouble(key)
     if trouble:
         raise Refused(trouble)
+    if reserved(key):
+        raise Refused(f"{key} is kept by rundesk itself and cannot be set here — "
+                      "`rundesk login --help` says how its accounts are connected")
     if not said:
         raise Refused(f"{key} was given nothing to keep — `rundesk env unset {key}` empties a name")
     _written({key: _sealed(key, said, at)}, at)
@@ -260,10 +296,17 @@ def changed(key: str, changing: Callable[[Optional[str]], str],
 
 
 def cleared(key: str, at: Optional[Path] = None) -> None:
-    """Empty a name, leaving the name itself. See `kept` for why the name stays."""
+    """Empty a name, leaving the name itself. See `kept` for why the name stays.
+
+    Refuses a `RESERVED` name for the reason `stated` does: emptying rundesk's own document would
+    discard every connected account on the install without ever naming one.
+    """
     trouble = name_trouble(key)
     if trouble:
         raise Refused(trouble)
+    if reserved(key):
+        raise Refused(f"{key} is kept by rundesk itself and cannot be emptied here — "
+                      "`rundesk login --help` says how its accounts are connected")
     _written({key: None}, at)
 
 
