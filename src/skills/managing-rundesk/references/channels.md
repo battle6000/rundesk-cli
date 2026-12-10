@@ -11,7 +11,7 @@ credential names, and whether unsolicited notifications go there. Two adapters s
 | `channels` or `channels list [<agent>]` | List all channels or one agent's. |
 | `channels add <agent> <adapter> --allow <id> [--allow <id> ...] [--notify] [--with '<adapter opts>']` | Connect and persist a channel after the adapter proves it can reach the platform. |
 | `channels show <agent> <adapter>` | Show the complete stored channel definition. |
-| `channels configure <agent> <adapter> [--allow <id> ...] [--deny <id> ...] [--notify]` | Add or remove allowed senders and places, or choose the notification channel. |
+| `channels configure <agent> <adapter> [--allow <id> ...] [--deny <id> ...] [--notify] [--notify-to <user-id> \| --notify-none]` | Add or remove allowed senders and places, or choose the notification channel. |
 | `channels test <agent> <adapter>` | Reach the platform again and report what the adapter found. |
 | `channels remove <agent> <adapter> [--confirm]` | Preview removal; `--confirm` removes the connection. |
 | `channels doctor [<agent>]` | Diagnose every channel or one agent's as READY, BLOCKED, UNREACHABLE, DANGLING, or GIVEN UP. |
@@ -41,9 +41,10 @@ Prefix every command with `"$RUNDESK_COMMAND"`.
    An entry naming nothing (`place:` with no ID) is refused. `--deny` takes an entry written exactly
    as it stands on the list. Rundesk decides admission, never the adapter, and a place entry never
    admits an event with no sender behind it.
-4. **Pass `--notify` on the first channel, and make it the owner's own direct message.** On Discord,
-   every allowed user receives unsolicited notices privately; no separate recipient list is needed.
-   See below: this is the one setup mistake the command cannot warn about.
+4. Select `--notify`, then separately configure Discord notification recipients with
+   `channels configure <agent> discord --notify-to <user-id>`. Repeat `--notify-to` for each intended
+   recipient; it replaces the list. Use admitted bare numeric user IDs. Never infer the owner from
+   admission order. Missing or empty recipients receive no default notices.
 5. Quote `--with` as one string. Rundesk passes those words to the adapter without a shell and does
    not interpret platform-specific options.
 6. Run `show`, `test`, and `doctor`; then inspect gateway logs after the gateway hosts it.
@@ -55,8 +56,8 @@ owner need not re-enter it for an unrelated retry.
 
 ## The notified channel, and why a first setup must not skip it
 
-**`--allow` is who may reach the agent and, on Discord, who receives its private unsolicited
-notices. `--notify` selects which channel adapter speaks first.** Only the first is required, so a
+**`--allow` controls conversation admission. `--notify` selects the adapter; Discord
+`--notify-to` separately selects its unsolicited recipients.** Only the first is required, so a
 channel added without `--notify` connects, answers when spoken to, and never says anything on its
 own.
 
@@ -70,9 +71,12 @@ never exist would hold the notice for ever, which is the same silence from the o
 `--notify` leaves a working agent and one word — `told no` — in the block it prints. Observed on a
 real setup: the bot answered a DM immediately and the owner asked why it had never announced itself.
 
-- **Make Discord the notified channel** on the first channel added. Each allowed user receives their
-  own private copy; adding or denying an allowed ID changes that recipient set when the adapter next
-  starts. Direct replies still stay only in the conversation that asked.
+- Configure recipients before starting or upgrading the adapter. Admission never subscribes another
+  user. `--notify-none` clears recipients without removing conversation access. Use recipient options
+  separately from `--allow`, `--deny`, and `--notify`; restart the gateway to activate saved settings.
+  Direct replies stay in the conversation that asked. Explicit schedule destinations stay explicit.
+- A downgrade to an older adapter restores its admission-based fanout even with these settings saved.
+  Keep notification containment in place before any downgrade; do not remove human access.
 - Adding it afterwards is `channels configure <agent> <adapter> --notify` — **then restart the
   gateway**, because the up-notice is said once per gateway and the one already running has
   said it.

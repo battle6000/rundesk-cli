@@ -495,3 +495,8 @@ at a home directory once emptied it, and then printed success.
 A checkout install has the program in a source tree while the data belongs under your home, so
 deriving the second from the first is right exactly until somebody runs the command from a checkout —
 which is what a developer does every time.
+
+Discord's existing channel `settings` object may hold `notification_recipients`, an array of bare
+user IDs. It changes no schema. Absent and empty both refuse default unsolicited delivery; neither
+inherits admission. The adapter reads it at startup. Older releases ignore it and retain their
+old audience behavior, so downgrade requires notification containment before restarting old code.

@@ -654,7 +654,7 @@ def the_token() -> str:
 
 
 def who_may_reach() -> List[str]:
-    """The ids this may work for, the owner first. Never shown to anybody, and never the answer.
+    """The ids this may work for; order does not establish ownership. Never shown to anybody, and never the answer.
 
     An empty list authorises **nobody** — never everybody. That is the rule other people have got
     backwards at real cost, and here it means an agent that answers no one rather than one that
@@ -1474,6 +1474,7 @@ class Reaching:
 
     def __init__(self, allow: List[str]) -> None:
         self.allow = allow
+        self.notice_settings = os.environ.get("RUNDESK_SETTINGS", "{}")
         self.client = None
         #: The mark now standing on a message, so the next one can be added before it is taken away.
         self.marks: Dict[str, str] = {}
@@ -1493,7 +1494,7 @@ class Reaching:
         self.asked: Dict[str, Any] = {}
         #: When each person was last shown the warning for something that cannot be undone.
         self.confirming: Dict[str, float] = {}
-        #: Each allowed person whose direct-message channel has been resolved for notices. The
+        #: Each addressed person whose direct-message channel has been resolved for notices. The
         #: allowlist is fixed for this process, so this is bounded by configuration rather than by
         #: how long the adapter runs.
         self.notice_places: Dict[str, int] = {}
@@ -1926,7 +1927,7 @@ class Reaching:
             # answer stands under the message that said it had begun rather than loose in the room
             # twenty minutes later. `_in_a_thread` degrades to the room, never refuses.
             named = it.get("threaded")
-            if named and it.get("reply_to"):
+            if named and it.get("reply_to") and (aimed is not None or it.get("notice") is not True):
                 places = [await self._in_a_thread(place, it["reply_to"], named)]
         # `OSError` is the backstop rather than a fourth expected case. Everything raised below is
         # meant to arrive as `Refused`, and one that did not — the snapshot, opened above its own
@@ -1979,7 +1980,7 @@ class Reaching:
             say(failed)
             return
         if sent is None:
-            say({"say": "failed", "id": given, "why": "there was no allowed Discord user to notify"})
+            say({"say": "failed", "id": given, "why": "there was no Discord notification recipient"})
             return
         # Ours, and remembered as ours: a later delivery told to quote this one must not ping its
         # author, which is this bot.
@@ -1992,7 +1993,7 @@ class Reaching:
         A place is already a channel and needs nothing of the platform. A person is not: the id on
         an allow list names *them*, and the conversation a bot writes to them is a channel Discord
         has to be asked to open. `_a_direct_message` is that ask, and it is the same one
-        `_notice_places` makes for every allowed user — one implementation, so a destination aimed
+        `_notice_places` makes for each notification recipient — one implementation, so a destination aimed
         at one person and a notice copied to all of them cannot resolve the same id two ways.
 
         **Refused rather than degraded.** Everything else here that cannot reach a platform falls
@@ -2013,7 +2014,7 @@ class Reaching:
 
         **`whose` is the caller's own words for what could not be opened**, because the two callers
         have different news. A notice copied to everybody that fails on one of them reached nobody,
-        and *for every allowed user* is what a reader has to act on; a delivery aimed at one person
+        and *for every notification recipient* is what a reader has to act on; a delivery aimed at one person
         failed for that person, and naming them is what a reader has to act on. One sentence for
         both would be wrong about one of them.
         """
@@ -2066,23 +2067,27 @@ class Reaching:
         return opened
 
     async def _notice_places(self) -> List[int]:
-        """Each allowed person's DM, once, without trusting the old configured destination.
+        """Resolve only explicitly selected recipients; admission never subscribes a person.
 
-        The allowlist holds user ids and `place` holds a channel id; treating one as the other sends
-        to an unrelated Discord object. Resolve the users through Discord instead. The first
-        resolved DM remains first, so its platform message id is the one rundesk can quote when a
-        scheduled report follows its announcement.
-
-        The configured place is deliberately not sent to on its own. An allowlist can change after
-        a channel was first configured, leaving its old `notify_place` behind; using it as a target
-        would keep notifying somebody who is no longer allowed. Older adapters still receive that
-        place and retain their existing single-recipient behavior.
+        Missing, empty or malformed settings fail closed. Validate the complete audience before
+        opening any DM, and never infer an owner from allowlist order or a stale stored place.
+        Settings and admission are captured at adapter startup; configuration needs a restart.
         """
-        if not self.allow:
-            raise Refused("there was no allowed Discord user to notify")
+        try:
+            settings = json.loads(self.notice_settings)
+        except (TypeError, ValueError) as why:
+            raise Refused("Discord notification settings are unreadable") from why
+        recipients = settings.get("notification_recipients", []) if isinstance(settings, dict) else None
+        if not isinstance(recipients, list) or any(
+                not isinstance(one, str) or not one.isascii() or not one.isdecimal()
+                or not one.strip("0") or one not in self.allow for one in recipients):
+            raise Refused("Discord notification recipients must be admitted user ids")
+        if not recipients:
+            raise Refused("no Discord notification recipients are configured; use channels "
+                          "configure <agent> discord --notify-to <user-id>")
         places: List[int] = []
-        for allowed in self.allow:
-            place = await self._a_direct_message(str(allowed), "for every allowed user")
+        for recipient in dict.fromkeys(recipients):
+            place = await self._a_direct_message(recipient, "for every notification recipient")
             if place not in places:
                 places.append(place)
         return places

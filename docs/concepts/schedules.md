@@ -169,7 +169,7 @@ Three states and never two:
 
 | What the row says | Where the run reports |
 |---|---|
-| no channel and no destination | the agent's notified channel and its recorded place, as before |
+| no channel and no destination | the agent's notified channel; Discord uses explicit notification recipients |
 | a channel and a place | that place, in a thread hanging off the notice |
 | a channel and a person | that person's direct message, with no thread |
 

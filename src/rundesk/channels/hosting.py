@@ -369,8 +369,8 @@ class Running(NamedTuple):
     #: record that has to be waited for, and it answers nobody.
     #:
     #: A plain dict on an immutable tuple, written by both threads — the loop as it delivers and
-    #: the drain as answers land — and **not under `saying`**, which guards writing a line to the
-    #: adapter and nothing else. Every write here is one `__setitem__` or one `pop`, which is
+    #: the drain as answers land — and **not under `saying`**, which guards pipe writes and
+    #: running-record replacements. Every write here is one `__setitem__` or one `pop`, which is
     #: indivisible; anything that ever needs to read this and then write it back on the strength of
     #: what it read has to take a lock, because that pair is not.
     #:
@@ -422,7 +422,10 @@ class Running(NamedTuple):
     #: gateway's loop delivers and stops, and the thread draining its stdout marks what has just
     #: arrived. A line half written by one and finished by the other is a line the adapter cannot
     #: parse, and this seam is newline-delimited JSON — one bad line there is not one bad record.
-    #: `None` on an adapter this process did not start, which is also one it never speaks to.
+    #: Also guards reading and replacing this adapter's running record, including its removal:
+    #: a reader's ready/gone update must not erase a stop result, or resurrect a released record.
+    #: Never held across a process wait or stream close. `None` on an adopted adapter, which has
+    #: neither a reader nor a pipe writer in this process.
     saying: Optional[threading.Lock] = None
     #: What answers a message that arrives here, or `None` where nothing does — see
     #: `Answering`. Carried on the adapter rather than looked up, because the thread
@@ -448,6 +451,13 @@ class Running(NamedTuple):
     #: gateway loop can replace a live but unreachable adapter without confusing a short reconnect
     #: with a failure.
     disconnected_at: Optional[float] = None
+
+    #: An owned stop that could not finish must retry group cleanup before ordinary reaping.
+    #: Keep its reason and actual terminal status: the leader may already have been collected
+    #: while descendants still hold the claim. Neither their survival nor a later unknown status
+    #: may turn exit 78 into a timed retry. These belong only to this gateway's in-memory record.
+    ending: Optional[str] = None
+    exit_code: Optional[int] = None
 
 
 class Watching(NamedTuple):
@@ -1288,21 +1298,23 @@ def _heard(agent: str, where: Path, one: Running, line: str, admitting: kept.Adm
         if one.connected is not None:
             one.connected.set()
         if watching is not None:
-            current = watching.running.get(kind)
-            if current is not None and current.pid == one.pid:
-                watching.running[kind] = current._replace(disconnected_at=None)
+            with one.saying if one.saying is not None else contextlib.nullcontext():
+                current = watching.running.get(kind)
+                if current is not None and current.pid == one.pid:
+                    watching.running[kind] = current._replace(disconnected_at=None)
         _note(where, f"channel {kind}: connected"
                      + (f" as {record.get('as')}" if record.get("as") else ""))
     elif saying == "gone":
         if one.connected is not None:
             one.connected.clear()
         if watching is not None:
-            current = watching.running.get(kind)
-            if current is not None and current.pid == one.pid:
-                watching.running[kind] = current._replace(
-                    disconnected_at=(current.disconnected_at
-                                     if current.disconnected_at is not None
-                                     else time.monotonic()))
+            with one.saying if one.saying is not None else contextlib.nullcontext():
+                current = watching.running.get(kind)
+                if current is not None and current.pid == one.pid:
+                    watching.running[kind] = current._replace(
+                        disconnected_at=(current.disconnected_at
+                                         if current.disconnected_at is not None
+                                         else time.monotonic()))
         _note(where, f"channel {kind}: lost the connection ({record.get('why') or 'no reason given'})",
               logs.WARNING)
     elif saying == "note":
@@ -1728,6 +1740,9 @@ def _reaped(agent: str, where: Path, watching: Watching) -> None:
       # `firing._reaped` guards each item for exactly this reason and this dropped it.
       with contextlib.suppress(Exception):
         if one.mine and one.pid:
+            if one.ending is not None:
+                _ended(agent, where, one, watching, ENDING_WITHIN, one.ending)
+                continue
             gone = programs.collected(one.pid)
             if not gone.over:
                 if one.listening is None or not one.listening.is_alive():
@@ -1792,15 +1807,53 @@ def _ended(agent: str, where: Path, one: Running, watching: Watching, within: fl
     arrived at by tidying up. Kept in `running` for the same reason: nothing may start a second
     adapter beside one that is still holding the claim.
     """
-    if not _may_be_signalled(agent, where, one, watching):
-        return False
-    _asked_to_stop(where, one)
-    stuck = programs.stop(one.pid, gently_for=within * 0.6, firmly_for=within * 0.4)
+    code = one.exit_code
+    finished = False
+    if one.mine and one.ending is not None:
+        # The previous stop may have collected the leader before refusing group cleanup. A
+        # historical parent relationship no longer vouches for that pid. Retain a known status;
+        # otherwise collect a child that finished between beats before deciding whether to signal.
+        gone = programs.collected(one.pid) if code is None else programs.Collected(True, code)
+        if code is None:
+            code = gone.code
+            if code is not None:
+                # A claim probe may fail. Save the status before any operation can raise and
+                # leave the next beat with an already collected child and no terminal code.
+                with one.saying if one.saying is not None else contextlib.nullcontext():
+                    current = watching.running.get(one.kind)
+                    if current is not None and current.pid == one.pid:
+                        one = current._replace(exit_code=code)
+                        watching.running[one.kind] = one
+        finished = gone.over and not still_running(agent, one.kind)
+    stuck = ""
+    if not finished:
+        if not _may_be_signalled(agent, where, one, watching):
+            return False
+        _asked_to_stop(where, one)
+        if one.mine:
+            stuck, collected = programs.stop_and_collect(
+                one.pid, gently_for=within * 0.6, firmly_for=within * 0.4)
+            if code is None:
+                code = collected
+        else:
+            stuck = programs.stop(one.pid, gently_for=within * 0.6, firmly_for=within * 0.4)
     if stuck:
+        if one.mine:
+            with one.saying if one.saying is not None else contextlib.nullcontext():
+                current = watching.running.get(one.kind)
+                if current is not None and current.pid == one.pid:
+                    watching.running[one.kind] = current._replace(
+                        ending=said, exit_code=current.exit_code if code is None else code)
         _said_once(where, watching, one.kind, f"channel {one.kind}: would not stop: {stuck}")
         return False
-    _note(where, f"channel {one.kind}: {said}")
+    if code is not None and code > 0:
+        _note(where, f"channel {one.kind}: the adapter stopped with code {code}", logs.WARNING)
+        _said_on_the_way_out(agent, where, one.kind)
+    if code != WILL_NOT_FIX:
+        _note(where, f"channel {one.kind}: {said}")
     _let_go(agent, where, one, watching)
+    if code == WILL_NOT_FIX:
+        _will_not_come_right(agent, where, watching, one.kind)
     return True
 
 
@@ -1812,11 +1865,9 @@ def _may_be_signalled(agent: str, where: Path, one: Running, watching: Watching)
     process holding it, so something is certainly there. A pid read off a claim nobody holds is a
     number that now belongs to something else, and signalling it reaches a stranger's program.
 
-    **The claim is not re-asked for one this process started, and that is not the check being
-    skipped.** A child of this process cannot have its number reused while its status is uncollected,
-    and `utils.programs` holds the wrapper until it is reaped — so ownership is already the proof the
-    claim would be standing in for. The asymmetry is the two ways of knowing the same thing, not two
-    standards.
+    An owned child whose status has not been collected still vouches for its pid. Once a stop
+    retains a terminal status, only a held claim vouches for the surviving group. `_ended` first
+    settles retries whose leader and claim are both gone, retaining their original exit status.
 
     `programs.a_pid` is the other half: `0` is this process's own group and `1` is the machine's
     init, so a record that lost its pid — written by a gateway killed in the instant between
@@ -1825,7 +1876,7 @@ def _may_be_signalled(agent: str, where: Path, one: Running, watching: Watching)
     somebody can act on it, because the honest report of a state with no command behind it is the
     state, not silence.
     """
-    if not one.mine and not still_running(agent, one.kind):
+    if (not one.mine or one.exit_code is not None) and not still_running(agent, one.kind):
         return False                      # nobody holds the claim: it is already over
     if programs.a_pid(one.pid) is None:
         _said_once(where, watching, one.kind,
@@ -1839,9 +1890,8 @@ def _may_be_signalled(agent: str, where: Path, one: Running, watching: Watching)
 def _asked_to_stop(where: Path, one: Running) -> None:
     """Ask an adapter to stop through the protocol before it is signalled.
 
-    A platform is politer about a connection that says goodbye than one that vanishes, and an
-    adapter that can clear a presence should be given the chance. It is asked and not waited for —
-    the signal follows either way.
+    A platform is politer about a connection that says goodbye than one that vanishes. The caller
+    gives an owned child a bounded chance to finish before signalling its group.
     """
     if one.talking is not None:
         _said_to(where, one, {"do": "stop"})
@@ -1879,7 +1929,8 @@ def _let_go(agent: str, where: Path, one: Running, watching: Watching) -> None:
                 end.close()
     with contextlib.suppress(OSError):
         files.remove_one(record_of(agent, one.kind))
-    watching.running.pop(one.kind, None)
+    with one.saying if one.saying is not None else contextlib.nullcontext():
+        watching.running.pop(one.kind, None)
     watching.waiting[one.kind] = time.monotonic()
 
 

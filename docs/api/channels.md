@@ -17,7 +17,7 @@ they say it.
 | `channels [list [<agent>]]` | every agent's channels, or one agent's |
 | `channels add <agent> <adapter> --allow <id> [--notify] [--with '<adapter opts>']` | connect an agent to a platform |
 | `channels show <agent> <adapter>` | everything one channel was given |
-| `channels configure <agent> <adapter> [--allow <id>] [--deny <id>] [--notify]` | change who may reach it, or what is notified |
+| `channels configure <agent> <adapter> [--allow <id>] [--deny <id>] [--notify] [--notify-to <user-id> \| --notify-none]` | change who may reach it, or what is notified |
 | `channels test <agent> <adapter>` | reach the platform again, and say what it found |
 | `channels remove <agent> <adapter> --confirm` | take one away |
 | `channels doctor [<agent>]` | what cannot be used, and exactly why |
@@ -171,7 +171,7 @@ failed, the failure says so and names `rundesk channels configure <agent> <adapt
 than sending somebody to add a channel that is already standing.
 
 **`--notify` is the other half of a first setup, and nothing refuses its absence.** `--allow` is who
-may *reach* the agent and, on Discord, who receives private unprompted notices; `--notify` selects
+may *reach* the agent; `--notify` selects
 the channel adapter where the agent *speaks first*. Left off, the channel connects
 and answers when spoken to and never says anything unprompted — no gateway coming up or going down,
 no schedule report, no delegation handing back a result. That is a legitimate thing to want, so it
@@ -179,8 +179,8 @@ is not an error; the only sign is `told no` in the block above. The up-notice is
 notified channel having reached its platform, and an agent with no notified channel counts as ready
 rather than waiting for a connection that will never exist.
 
-So **make Discord the notified channel on the first channel added**. Every allowed user receives
-their own private copy while direct answers remain in the conversation that asked. Adding it later
+Select the notified channel and explicitly configure its Discord notification recipients.
+Direct answers remain in the conversation that asked. Adding it later
 is `channels configure <agent> <adapter> --notify`, followed by a gateway restart: the
 up-notice is said once per gateway, and one already running has said it.
 
@@ -239,8 +239,25 @@ rather than a bare `--` because argparse matches positionals in contiguous runs,
 them makes the most natural spelling of `--` an `unrecognized arguments` error.
 
 `--notify` makes this the channel adapter unprompted things go through. At most one channel per agent
-may be that. The shipped Discord adapter privately resolves every allowed user; the adapter-reported
-place remains the compatible destination for adapters that do not fan out.
+may be that. Discord sends only to explicitly configured notification recipients.
+
+```sh
+rundesk channels configure ava discord --notify-to 123456789012345678
+rundesk channels configure ava discord --notify
+rundesk gateways restart ava
+```
+
+`--notify-to` replaces the complete recipient list; repeat it for multiple recipients. Use bare
+numeric user IDs already admitted by that channel. `--notify-none` clears the list. These options
+are Discord-only and must be used separately from `--allow`, `--deny`, and `--notify`. They preserve
+conversation admission and all other settings. Saved settings take effect on adapter restart.
+
+**Upgrade behavior:** absent or empty recipients send no default notices. There is no automatic
+owner selection and no migration from admission. Configure each agent's intended audience before
+restarting on this version. Invalid or no-longer-admitted recipients refuse the whole default
+notice before sending. Explicit schedule destinations and direct replies keep their own audience.
+An older adapter ignores the new setting and still broadcasts to admitted users; a code downgrade
+alone is therefore not a privacy-safe rollback.
 
 #### Moving an existing channel onto the agent's own name
 

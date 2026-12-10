@@ -193,6 +193,13 @@ def register(sub: Subcommands) -> None:
     changed.add_argument("--notify", action="store_true",
                          help="make this the channel unprompted things go to")
 
+    recipients = changed.add_mutually_exclusive_group()
+    recipients.add_argument("--notify-to", metavar="<user-id>", action="append", default=None,
+                            help="Discord only: replace notification recipients; repeat for each "
+                                 "admitted user. Does not change conversation access")
+    recipients.add_argument("--notify-none", action="store_true",
+                            help="Discord only: clear notification recipients; keep conversation access")
+
     tried = what.add_parser("test", help="ask the adapter to reach the platform again, and say "
                                          "what it found")
     _named(tried)
@@ -713,7 +720,15 @@ def _where_it_writes(row: Dict[str, Any]) -> str:
     if not row.get("notified"):
         return ""
     if row.get("kind") == "discord":
-        return " — unprompted things go privately to every allowed user"
+        try:
+            settings = json.loads(row.get("settings") or "{}")
+            recipients = settings.get("notification_recipients", [])
+            if not isinstance(recipients, list) or any(not isinstance(one, str) for one in recipients):
+                raise ValueError("invalid recipients")
+        except (TypeError, ValueError, AttributeError):
+            return " — saved notification recipients are unreadable; new adapters refuse default notices"
+        return (" — saved notification recipients: " + ", ".join(recipients) if recipients else
+                " — saved: no notification recipients configured; new adapters refuse default notices")
     return f" — unprompted things go to {as_written(row.get('notify_place'))}"
 
 
@@ -787,7 +802,12 @@ def _the_program_behind(kind: str) -> str:
 def _configured(args: argparse.Namespace) -> int:
     """Change who may reach an agent here, or which channel is the one it writes to unprompted."""
     typed = f"rundesk channels configure {args.agent} {args.adapter}"
-    trouble = change_trouble(args.allow, args.deny, args.notify, typed)
+    recipients = [] if args.notify_none else args.notify_to
+    if recipients is not None:
+        if args.adapter != "discord" or args.allow or args.deny or args.notify:
+            return _failed("notification recipients are configured separately on Discord; "
+                           "do not combine with --allow, --deny or --notify", "nothing was changed")
+    trouble = change_trouble(args.allow, args.deny, args.notify or recipients is not None, typed)
     if trouble:
         return _failed(trouble, "nothing was changed")
 
@@ -797,6 +817,21 @@ def _configured(args: argparse.Namespace) -> int:
 
     try:
         with locking.only_one(paths.lock(), "this install", locking.WHILE_A_DIRECTORY_MOVES):
+            if recipients is not None:
+                row = kept.one(args.agent, args.adapter)
+                admitted = kept.admitting(row).senders
+                if any(not one.isascii() or not one.isdecimal() or not one.strip("0")
+                       or one not in admitted for one in recipients):
+                    return _failed("notification recipients must be admitted Discord user ids "
+                                   "in bare numeric form", "nothing was changed")
+                try:
+                    settings = json.loads(row.get("settings") or "{}")
+                except (TypeError, ValueError):
+                    return _failed("channel settings are unreadable", "nothing was changed")
+                if not isinstance(settings, dict):
+                    return _failed("channel settings are not an object", "nothing was changed")
+                settings["notification_recipients"] = list(dict.fromkeys(recipients))
+                kept.changed(args.agent, args.adapter, {"settings": json.dumps(settings)})
             if args.allow or args.deny:
                 # Read, decided and written inside one transaction by `kept.allowing`, which is why
                 # the whole list is never handed back and forth: two commands racing each other over
@@ -811,6 +846,8 @@ def _configured(args: argparse.Namespace) -> int:
         return _failed(str(why), "nothing was changed")
 
     print(f"{args.agent}'s {args.adapter} channel changed")
+    if recipients is not None:
+        print("        saved notification recipients; restart the gateway to activate them")
     return _described(args.agent, args.adapter, {})
 
 

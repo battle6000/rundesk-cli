@@ -77,11 +77,12 @@ A channel connects the agent to a platform. Discord is the adapter that ships:
 
 ```sh
 rundesk channels add ava discord --allow <your-discord-user-id> --notify
+rundesk channels configure ava discord --notify-to <your-discord-user-id>
 rundesk gateways start ava
 ```
 
 `--notify` makes this the channel adapter unprompted things go through — gateway notices, scheduled
-results, delegation answers. Discord sends each one privately to every allowed user. The
+results, delegation answers. Discord sends each one privately to each explicitly configured notification recipient. The
 [full Discord setup guide](./discord.md) walks through the Developer Portal and the permissions it
 needs.
 
@@ -91,7 +92,7 @@ needs.
 rundesk schedules add ava daily --when "0 4 * * *" --ask "review yesterday's changes"
 ```
 
-The result is delivered through the agent's notified channel adapter; on Discord, every allowed user
+The result is delivered through the agent's notified channel adapter; on Discord, each explicitly configured notification recipient
 gets a private copy. `rundesk schedules run ava daily` runs it now, in this terminal, without using
 up the moment it was due for.
 

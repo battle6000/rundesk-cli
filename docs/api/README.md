@@ -81,7 +81,7 @@ rundesk schedules remove <agent> <schedule>       # take one away
 rundesk channels list [<agent>]           # every agent's channels, and how each one stands
 rundesk channels add <agent> <adapter> --allow <id> [--notify] [--with '<adapter opts>']
 rundesk channels show <agent> <adapter>   # everything one channel was given
-rundesk channels configure <agent> <adapter> [--allow <id>] [--deny <id>] [--notify]
+rundesk channels configure <agent> <adapter> [--allow <id>] [--deny <id>] [--notify] [--notify-to <user-id> | --notify-none]
 rundesk channels test <agent> <adapter>   # reach the platform again, and say what it found
 rundesk channels remove <agent> <adapter> --confirm       # take one away
 rundesk channels doctor [<agent>]         # what cannot be used, and exactly why

@@ -411,11 +411,11 @@ class ConnectingAnAgent(Channels):
         self.assertEqual("chat", told["kind"])
         self.assertEqual("1180", told["notify_place"])
 
-    def test_a_notified_discord_channel_says_every_allowed_user_will_be_notified(self):
+    def test_a_notified_discord_channel_warns_when_recipients_are_missing(self):
         self.a_channel("--notify", kind="discord")
         code, out, err = self.rundesk("channels", "show", "alan", "discord")
         self.assertEqual(0, code, err)
-        self.assertIn("unprompted things go privately to every allowed user", out)
+        self.assertIn("no notification recipients configured", out)
         self.assertNotIn("unprompted things go to 1180", out)
 
     def test_without_notify_the_agent_tells_nobody_anything(self):
@@ -640,6 +640,75 @@ class WhatAnAllowEntryMayName(Channels):
         self.assertEqual(1, code)
         self.assertIn("names no place", err)
         self.assertEqual(["1180"], kept.who_may_reach(kept.one("alan", "chat")))
+
+
+class ConfiguringDiscordRecipients(Channels):
+    def setUp(self) -> None:
+        super().setUp()
+        self.a_channel("--allow", "sender:2207", "--notify", kind="discord")
+
+    def test_selection_preserves_admission_and_other_settings_and_requires_restart(self):
+        before = kept.one("alan", "discord")
+        code, out, err = self.rundesk("channels", "configure", "alan", "discord",
+                                    "--notify-to", "2207", "--notify-to", "2207")
+        self.assertEqual(0, code, err)
+        after = kept.one("alan", "discord")
+        self.assertEqual(before["allowed"], after["allowed"])
+        self.assertEqual(before["notified"], after["notified"])
+        settings = json.loads(before["settings"])
+        settings["notification_recipients"] = ["2207"]
+        self.assertEqual(settings, json.loads(after["settings"]))
+        self.assertIn("restart the gateway", out)
+        self.assertNotIn("every allowed user", out)
+
+    def test_saved_selection_is_handed_to_adapter_without_narrowing_admission(self):
+        code, _, err = self.rundesk("channels", "configure", "alan", "discord",
+                                   "--notify-to", "2207")
+        self.assertEqual(0, code, err)
+        row = kept.one("alan", "discord")
+        environment = hosting._the_environment("alan", "discord", row)
+        self.assertEqual("1180,2207", environment["RUNDESK_ALLOW"])
+        self.assertEqual(["2207"], json.loads(environment["RUNDESK_SETTINGS"])["notification_recipients"])
+
+    def test_empty_selection_and_rollback_leave_every_human_admitted(self):
+        before = kept.one("alan", "discord")["allowed"]
+        for flags, expected in ((["--notify-to", "1180"], ["1180"]),
+                                (["--notify-none"], []),
+                                (["--notify-to", "1180"], ["1180"])):
+            code, _, err = self.rundesk("channels", "configure", "alan", "discord", *flags)
+            self.assertEqual(0, code, err)
+            row = kept.one("alan", "discord")
+            self.assertEqual(before, row["allowed"])
+            self.assertEqual(expected, json.loads(row["settings"])["notification_recipients"])
+
+    def test_invalid_audience_or_mixed_access_change_is_refused_without_writes(self):
+        before = kept.one("alan", "discord")
+        for flags in (["--notify-to", "999"], ["--notify-to", "9" * 5000],
+                      ["--notify-to", "place:1180"],
+                      ["--notify-to", ""], ["--notify-to", "sender:1180"],
+                      ["--notify-to", "1180", "--allow", "999"],
+                      ["--notify-none", "--deny", "1180"],
+                      ["--notify-to", "1180", "--notify"],
+                      ["--notify-to", "1180", "--notify-none"]):
+            with self.subTest(flags=flags):
+                code, _, _ = self.rundesk("channels", "configure", "alan", "discord", *flags)
+                self.assertNotEqual(0, code)
+                self.assertEqual(before, kept.one("alan", "discord"))
+
+    def test_other_adapters_cannot_claim_this_configuration(self):
+        self.a_channel(kind="chat")
+        before = kept.one("alan", "chat")
+        code, _, _ = self.rundesk("channels", "configure", "alan", "chat", "--notify-to", "1180")
+        self.assertEqual(1, code)
+        self.assertEqual(before, kept.one("alan", "chat"))
+
+    def test_new_admission_does_not_expand_saved_recipients(self):
+        self.rundesk("channels", "configure", "alan", "discord", "--notify-to", "1180")
+        code, _, err = self.rundesk("channels", "configure", "alan", "discord", "--allow", "3300")
+        self.assertEqual(0, code, err)
+        row = kept.one("alan", "discord")
+        self.assertIn("3300", kept.admitting(row).senders)
+        self.assertEqual(["1180"], json.loads(row["settings"])["notification_recipients"])
 
 
 class AskingItToConnectAgain(Channels):

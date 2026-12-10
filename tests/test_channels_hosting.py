@@ -31,6 +31,7 @@ import fcntl
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
 import unittest
@@ -1717,6 +1718,446 @@ class WhenOneStops(Hosting):
                          "what was copied into the log is not bounded by SAID_AT_MOST")
         self.assertNotIn("line 0 of what went wrong", said,
                          "the whole of the error stream was copied, not its tail")
+
+
+class WhenExitAndReaderRace(Hosting):
+    """Real children cross the poll/EOF boundaries only when the case releases them."""
+
+    def an_intentional_stop(self, body, expected_code):
+        self.an_adapter(body=body)
+        self.a_channel()
+        watching = self.hosting_now()
+        one = watching.running["discord"]
+        self.assertTrue(one.connected.wait(PATIENCE))
+        hosting.errors_of(self.agent, "discord").write_text("an old recovered error\n")
+        collected = []
+        stop = programs.stop_and_collect
+
+        def observed(*args, **kwargs):
+            result = stop(*args, **kwargs)
+            collected.append(result)
+            return result
+
+        with mock.patch.object(programs, "stop_and_collect", side_effect=observed):
+            hosting.stopping(self.agent, self.where, watching, within=1.0)
+
+        self.assertEqual([("", expected_code)], collected)
+        self.assertNotIn("discord", watching.running)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(one.pid, 0)
+        said = self.said_in_the_log()
+        self.assertIn("stopped with this gateway", said)
+        self.assertNotIn("WARNING", said)
+        self.assertNotIn("ERROR", said)
+        self.assertNotIn("an old recovered error", said)
+
+    def test_an_intentional_clean_stop_does_not_replay_old_errors(self):
+        self.an_intentional_stop(AN_ADAPTER, 0)
+
+    def test_an_intentional_term_stop_does_not_replay_old_errors(self):
+        self.an_intentional_stop(AN_ADAPTER.replace("        break", "        continue"),
+                                 -signal.SIGTERM)
+
+    def test_an_intentional_kill_stop_does_not_replay_old_errors(self):
+        body = AN_ADAPTER.replace("        break", "        continue").replace(
+            "import json, os, sys, time", "import json, os, sys, time, signal\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+        self.an_intentional_stop(body, -signal.SIGKILL)
+
+    def test_refused_group_cleanup_keeps_78_across_later_beats(self):
+        self.refused_group_cleanup()
+
+    def test_a_collected_group_ending_between_beats_is_not_signalled_again(self):
+        self.refused_group_cleanup(ends_between_beats=True)
+
+    def refused_group_cleanup(self, ends_between_beats=False):
+        self.an_adapter(body="""#!/usr/bin/env python3
+import json, os, signal, sys
+reading, writing = os.pipe()
+if os.fork() == 0:
+    os.close(reading)
+    os.close(0)
+    os.close(1)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.write(writing, b"ready")
+    os.close(writing)
+    while True:
+        signal.pause()
+os.close(writing)
+assert os.read(reading, 5) == b"ready"
+os.close(reading)
+print(json.dumps({"say": "ready"}), flush=True)
+for line in sys.stdin:
+    if json.loads(line)["do"] == "exit":
+        sys.stderr.write("the terminal explanation\\n")
+        raise SystemExit(78)
+""")
+        self.a_channel()
+        watching = self.hosting_now()
+        one = watching.running["discord"]
+        self.assertTrue(one.connected.wait(PATIENCE))
+        self.told_to(one, "exit")
+        self.exited(one)
+        signal_group = os.killpg
+        refusals = []
+
+        def refuse_kill(group, how):
+            if group == one.pid and how == signal.SIGKILL:
+                refusals.append(group)
+                raise PermissionError("controlled cleanup refusal")
+            return signal_group(group, how)
+
+        with mock.patch.object(os, "killpg", side_effect=refuse_kill), \
+                mock.patch.object(hosting, "ENDING_WITHIN", 0.2), \
+                mock.patch.object(hosting, "AGAIN_AFTER", 0.0):
+            # The real gentle wait collects the exited leader; its child refuses SIGTERM.
+            self.assertFalse(hosting._ended(
+                self.agent, self.where, one, watching, 0.2, "stopped with this gateway"))
+            self.assertEqual([one.pid], refusals)
+            self.assertFalse(programs.ready_to_collect(one.pid))
+            for _ in range(2):
+                self.assertIn("discord", watching.running)
+                self.assertEqual(one.pid, watching.running["discord"].pid)
+                self.assertTrue(hosting.record_of(self.agent, "discord").exists())
+                self.assertTrue(hosting.still_running(self.agent, "discord"))
+                os.killpg(one.pid, 0)
+                self.looked_again(watching)
+            self.assertEqual([one.pid] * 3, refusals)
+            self.assertEqual([one.pid], self.pids, "a replacement overlapped the surviving group")
+
+        if ends_between_beats:
+            # The actual descendant releases its inherited claim before the next beat. The old
+            # pid now resolves to an unrelated group; never deliver a real signal to that number.
+            os.killpg(one.pid, signal.SIGKILL)
+
+            def group_gone():
+                try:
+                    os.killpg(one.pid, 0)
+                except ProcessLookupError:
+                    return True
+                return False
+
+            self.assertTrue(support.waited_until(group_gone, PATIENCE))
+            self.assertFalse(hosting.still_running(self.agent, "discord"))
+            with mock.patch.object(os, "getpgid", return_value=one.pid + 100000), \
+                    mock.patch.object(os, "killpg") as signalled:
+                self.looked_again(watching)
+            signalled.assert_not_called()
+        else:
+            self.looked_again(watching)
+        self.permanently_refused(watching, one)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(one.pid, 0)
+        self.assertEqual([one.pid], self.pids)
+
+    def a_waiting_adapter(self, code=78):
+        self.an_adapter(body="""#!/usr/bin/env python3
+import json, os, sys
+print(json.dumps({"say": "ready"}), flush=True)
+for line in sys.stdin:
+    command = json.loads(line)["do"]
+    if command == "close":
+        sys.stdout.close()
+        os.close(1)
+    elif command == "exit":
+        sys.stderr.write("the terminal explanation\\n")
+        raise SystemExit(EXIT_CODE)
+""".replace("EXIT_CODE", str(code)))
+        self.a_channel()
+        watching = self.hosting_now()
+        one = watching.running["discord"]
+        self.assertTrue(one.connected.wait(PATIENCE))
+        return watching, one
+
+    def told_to(self, one, command):
+        self.assertTrue(hosting._said_to(self.where, one, {"do": command}))
+
+    def exited(self, one):
+        self.assertTrue(support.waited_until(
+            lambda: programs.ready_to_collect(one.pid), PATIENCE))
+        one.listening.join(PATIENCE)
+        self.assertFalse(one.listening.is_alive())
+
+    def permanently_refused(self, watching, one):
+        self.assertNotIn("discord", watching.running)
+        self.assertFalse(programs.alive(one.pid))
+        self.assertFalse(hosting.still_running(self.agent, "discord"))
+        self.assertFalse(hosting.record_of(self.agent, "discord").exists())
+        self.assertEqual(hosting.NEVER_AGAIN, watching.waiting["discord"])
+        self.assertIn("EX_CONFIG", hosting.will_not_start(self.agent, "discord"))
+        said = self.said_in_the_log()
+        self.assertIn("stopped with code 78", said)
+        self.assertIn("the terminal explanation", said)
+        self.assertIn("will not start it again", said)
+        with mock.patch.object(hosting, "AGAIN_AFTER", 0.0):
+            self.looked_again(watching)
+        self.assertNotIn("discord", watching.running)
+
+    def test_a_refused_ordinary_stop_settles_without_a_claim_and_retries_normally(self):
+        watching, one = self.a_waiting_adapter(code=2)
+        self.told_to(one, "exit")
+        self.exited(one)
+        with mock.patch.object(programs, "stop", return_value="controlled refusal"):
+            self.assertFalse(hosting._ended(
+                self.agent, self.where, one, watching, 0.2, "stopped with this gateway"))
+        self.assertEqual(2, watching.running["discord"].exit_code)
+        # Consume any remaining registry wrapper exactly as a refused group's wait does.
+        programs.collected(one.pid)
+        self.assertFalse(hosting.still_running(self.agent, "discord"))
+        with mock.patch.object(programs, "stop_and_collect", return_value=("unvouched", None)) as stop:
+            self.looked_again(watching)
+        stop.assert_not_called()
+        self.assertNotIn("discord", watching.running)
+        self.assertFalse(hosting.record_of(self.agent, "discord").exists())
+        self.assertNotEqual(hosting.NEVER_AGAIN, watching.waiting["discord"])
+        self.assertEqual("", hosting.will_not_start(self.agent, "discord"))
+        watching.waiting["discord"] -= hosting.AGAIN_AFTER + 1
+        self.looked_again(watching)
+        self.assertNotEqual(one.pid, watching.running["discord"].pid)
+
+    def test_a_retry_retains_newly_collected_78_when_the_claim_probe_fails(self):
+        watching, one = self.a_waiting_adapter()
+        with mock.patch.object(programs, "stop", return_value="controlled refusal"):
+            self.assertFalse(hosting._ended(
+                self.agent, self.where, one, watching, 0.2, "stopped with this gateway"))
+        self.assertIsNone(watching.running["discord"].exit_code)
+        self.told_to(one, "exit")
+        self.exited(one)
+        with mock.patch.object(hosting, "still_running", side_effect=OSError("claim unavailable")):
+            hosting._reaped(self.agent, self.where, watching)
+        self.assertIn("discord", watching.running)
+        self.assertEqual(78, watching.running["discord"].exit_code)
+        with mock.patch.object(programs, "stop_and_collect") as stop:
+            self.looked_again(watching)
+        stop.assert_not_called()
+        self.permanently_refused(watching, one)
+
+    def test_a_reader_update_cannot_erase_a_concurrent_stop_result(self):
+        self.reader_during_stop("ready")
+
+    def test_a_reader_update_cannot_erase_a_concurrent_stop_result_gone(self):
+        self.reader_during_stop("gone")
+
+    def reader_during_stop(self, message):
+        watching, one = self.a_waiting_adapter()
+        self.told_to(one, "exit")
+        self.exited(one)
+        reader_has_snapshot = threading.Event()
+        release_reader = threading.Event()
+        stop_at_update = threading.Event()
+        errors = []
+        reader = None
+        stopper = None
+        held = threading.Lock()
+
+        class ObservedLock:
+            def __enter__(self):
+                if threading.current_thread() is stopper:
+                    stop_at_update.set()
+                held.acquire()
+
+            def __exit__(self, *args):
+                held.release()
+
+        class PausedRead(dict):
+            def get(self, key, default=None):
+                current = super().get(key, default)
+                if threading.current_thread() is reader:
+                    reader_has_snapshot.set()
+                    if not release_reader.wait(PATIENCE):
+                        raise AssertionError("reader was never released")
+                return current
+
+        one = one._replace(saying=ObservedLock(), disconnected_at=123.0)
+        watching.running["discord"] = one
+        watching = watching._replace(running=PausedRead(watching.running))
+        self.started.append(watching)
+
+        def read():
+            try:
+                hosting._heard(self.agent, self.where, one,
+                               json.dumps({"say": message}), kept.Admitting((), ()), watching)
+            except Exception as why:  # noqa: BLE001 — report thread failures in the test
+                errors.append(why)
+
+        def end():
+            try:
+                hosting._ended(self.agent, self.where, one, watching, 0.2,
+                               "stopped with this gateway")
+            except Exception as why:  # noqa: BLE001 — report thread failures in the test
+                errors.append(why)
+            finally:
+                stop_at_update.set()
+
+        reader = threading.Thread(target=read)
+        stopper = threading.Thread(target=end)
+        with mock.patch.object(programs, "stop", return_value="controlled refusal"), \
+                mock.patch.object(hosting, "_asked_to_stop"):
+            try:
+                reader.start()
+                self.assertTrue(reader_has_snapshot.wait(PATIENCE))
+                stopper.start()
+                self.assertTrue(stop_at_update.wait(PATIENCE))
+            finally:
+                release_reader.set()
+                reader.join(PATIENCE)
+                if stopper.ident is not None:
+                    stopper.join(PATIENCE)
+        self.assertFalse(reader.is_alive())
+        self.assertFalse(stopper.is_alive())
+        self.assertEqual([], errors)
+        current = watching.running["discord"]
+        self.assertEqual(78, current.exit_code)
+        self.assertEqual("stopped with this gateway", current.ending)
+        self.assertEqual(None if message == "ready" else 123.0, current.disconnected_at)
+        self.looked_again(watching)
+        self.permanently_refused(watching, one)
+
+    def test_a_stop_result_cannot_erase_an_interleaved_reader_update(self):
+        self.stop_during_reader("ready")
+
+    def test_a_stop_result_cannot_erase_an_interleaved_reader_update_gone(self):
+        self.stop_during_reader("gone")
+
+    def stop_during_reader(self, message):
+        watching, one = self.a_waiting_adapter()
+        self.told_to(one, "exit")
+        self.exited(one)
+        one = one._replace(disconnected_at=123.0 if message == "ready" else None)
+        watching.running["discord"] = one
+        stop = programs.stop_and_collect
+        disconnected = []
+
+        def heard_during_stop(*args, **kwargs):
+            result = stop(*args, **kwargs)
+            hosting._heard(self.agent, self.where, one,
+                           json.dumps({"say": message}), kept.Admitting((), ()), watching)
+            disconnected.append(watching.running["discord"].disconnected_at)
+            return result
+
+        with mock.patch.object(programs, "stop", return_value="controlled refusal"), \
+                mock.patch.object(programs, "stop_and_collect", side_effect=heard_during_stop):
+            self.assertFalse(hosting._ended(
+                self.agent, self.where, one, watching, 0.2, "stopped with this gateway"))
+        current = watching.running["discord"]
+        self.assertEqual(78, current.exit_code)
+        self.assertEqual("stopped with this gateway", current.ending)
+        self.assertEqual(disconnected, [current.disconnected_at])
+        self.looked_again(watching)
+        self.permanently_refused(watching, one)
+
+    def test_exit_after_the_poll_before_the_reader_check_keeps_78(self):
+        watching, one = self.a_waiting_adapter()
+        collect = programs.collected
+
+        def after_poll(pid):
+            observed = collect(pid)
+            self.assertFalse(observed.over)
+            self.told_to(one, "exit")
+            self.exited(one)
+            return observed                 # the genuine, now stale, poll result
+
+        with mock.patch.object(programs, "collected", side_effect=after_poll) as polled:
+            self.looked_again(watching)
+        polled.assert_called_once_with(one.pid)
+        self.permanently_refused(watching, one)
+
+    def test_exit_after_eof_before_termination_keeps_78(self):
+        watching, one = self.a_waiting_adapter()
+        self.told_to(one, "close")
+        one.listening.join(PATIENCE)
+        self.assertFalse(one.listening.is_alive())
+        end = hosting._ended
+
+        def after_eof(*args, **kwargs):
+            self.assertFalse(programs.ready_to_collect(one.pid))
+            self.told_to(one, "exit")
+            self.exited(one)
+            return end(*args, **kwargs)
+
+        with mock.patch.object(hosting, "_ended", side_effect=after_eof) as ended:
+            self.looked_again(watching)
+        self.assertEqual(1, ended.call_count)
+        self.permanently_refused(watching, one)
+
+    def test_eof_gets_a_bounded_chance_to_exit_before_a_signal(self):
+        watching, one = self.a_waiting_adapter()
+        self.told_to(one, "close")
+        one.listening.join(PATIENCE)
+        self.assertFalse(one.listening.is_alive())
+        wait = subprocess.Popen.wait
+        released = []
+
+        def at_wait(child, timeout=None):
+            if child.pid == one.pid and not released:
+                self.assertIsNone(child.poll())
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, hosting.ENDING_WITHIN)
+                self.told_to(one, "exit")
+                released.append(child.pid)
+            return wait(child, timeout=timeout)
+
+        with mock.patch.object(subprocess.Popen, "wait", at_wait):
+            self.looked_again(watching)
+        self.assertEqual([one.pid], released)
+        self.permanently_refused(watching, one)
+
+    def test_an_ordinary_exit_after_eof_keeps_its_code_and_timed_retry(self):
+        watching, one = self.a_waiting_adapter(code=2)
+        self.told_to(one, "close")
+        one.listening.join(PATIENCE)
+        self.assertFalse(one.listening.is_alive())
+        self.told_to(one, "exit")
+        self.exited(one)
+
+        self.looked_again(watching)
+
+        self.assertNotIn("discord", watching.running)
+        self.assertNotEqual(hosting.NEVER_AGAIN, watching.waiting["discord"])
+        self.assertEqual("", hosting.will_not_start(self.agent, "discord"))
+        self.assertIn("stopped with code 2", self.said_in_the_log())
+        self.assertIn("the terminal explanation", self.said_in_the_log())
+        self.assertFalse(programs.alive(one.pid))
+        self.looked_again(watching)
+        self.assertNotIn("discord", watching.running)
+        watching.waiting["discord"] -= hosting.AGAIN_AFTER + 1
+        self.looked_again(watching)
+        self.assertNotEqual(one.pid, watching.running["discord"].pid)
+
+    def test_eof_that_never_exits_is_killed_inside_the_existing_budget(self):
+        self.an_adapter(body=AN_ADAPTER_THAT_CLOSES_ITS_MOUTH.replace(
+            "print(json.dumps", "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print(json.dumps"))
+        self.a_channel()
+        watching = self.hosting_now()
+        one = watching.running["discord"]
+        one.listening.join(PATIENCE)
+        self.assertFalse(one.listening.is_alive())
+        began = time.monotonic()
+
+        self.looked_again(watching)
+
+        self.assertLess(time.monotonic() - began, hosting.ENDING_WITHIN)
+        self.assertNotIn("discord", watching.running)
+        self.assertFalse(programs.alive(one.pid))
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(one.pid, 0)
+        self.assertEqual("", hosting.will_not_start(self.agent, "discord"))
+        self.assertNotEqual(hosting.NEVER_AGAIN, watching.waiting["discord"])
+
+    def test_a_stop_refusal_keeps_the_record_and_prevents_a_replacement(self):
+        watching, one = self.a_waiting_adapter()
+        self.told_to(one, "close")
+        one.listening.join(PATIENCE)
+        self.assertFalse(one.listening.is_alive())
+        with mock.patch.object(programs, "stop", return_value="permission refused"), \
+                mock.patch.object(hosting, "ENDING_WITHIN", 0.1):
+            self.looked_again(watching)
+        self.assertEqual(one.pid, watching.running["discord"].pid)
+        self.assertTrue(hosting.record_of(self.agent, "discord").exists())
+        self.assertTrue(hosting.still_running(self.agent, "discord"))
+        self.assertNotIn("discord", watching.waiting)
+        self.assertIn("would not stop: permission refused", self.said_in_the_log())
 
 
 class RecoveringADisconnectedChannel(Hosting):

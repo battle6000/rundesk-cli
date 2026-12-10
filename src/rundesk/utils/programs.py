@@ -37,7 +37,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import IO, Any, Dict, NamedTuple, Optional, Sequence
+from typing import IO, Any, Dict, NamedTuple, Optional, Sequence, Tuple
 
 #: What a program that never started, or would not finish, has instead of an exit code.
 DID_NOT_START = "did not start"
@@ -669,6 +669,31 @@ def stop(pid: int, gently_for: float, firmly_for: float = 5.0) -> str:
             _settled(pid)
             return ""
     return f"{pid} and what it started were still running after being asked and then told to stop"
+
+
+def stop_and_collect(pid: int, gently_for: float, firmly_for: float = 5.0) -> Tuple[str, Optional[int]]:
+    """Stop the whole group and retain our child's actual exit code alongside any stop refusal.
+
+    EOF can precede exit. Give an owned child half the gentle budget to finish naturally, then
+    spend only the remainder on SIGTERM. The firm budget is untouched. Keep the wrapper locally:
+    `stop` collects the child while waiting for its group, discarding the registry entry and the
+    only copy of its status. A child we did not start has no status we may invent.
+
+    Even a finished leader goes through `stop`: descendants can still be holding its group alive.
+    The refusal string keeps `stop`'s meaning; an exit code alone never proves the group stopped.
+    """
+    started = _STARTED.get(pid)
+    deadline = time.monotonic() + gently_for
+    if started is not None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            started.wait(timeout=max(0.0, gently_for / 2))
+    trouble = stop(pid, gently_for=max(0.0, deadline - time.monotonic()), firmly_for=firmly_for)
+    code = started.poll() if started is not None else None
+    # An early signal refusal bypasses `stop`'s collection. The caller now owns this status;
+    # do not leave a terminal wrapper behind when its next retry can settle without signalling.
+    if trouble and code is not None and _STARTED.get(pid) is started:
+        _STARTED.pop(pid, None)
+    return trouble, code
 
 
 def _signalled(group: int, how: int) -> str:

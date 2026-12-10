@@ -18,6 +18,7 @@ import fcntl
 import io
 import os
 import select
+import subprocess
 import sys
 import threading
 import time
@@ -1101,6 +1102,81 @@ class AProgramThatKeepsRunning(support.Isolated):
         pid = self.given_running("import time; time.sleep(30)")
         self.assertFalse(programs.ready_to_collect(pid))
         self.assertFalse(programs.ready_to_collect(os.getpid()))
+
+    def test_stop_and_collect_keeps_the_exited_leaders_code_and_stops_its_child(self):
+        pid = self.given_running(
+            "import os, signal\n"
+            "reading, writing = os.pipe()\n"
+            "if os.fork() == 0:\n"
+            "    os.close(reading)\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "    os.write(writing, b'ready')\n"
+            "    os.close(writing)\n"
+            "    while True: signal.pause()\n"
+            "os.close(writing)\n"
+            "assert os.read(reading, 5) == b'ready'\n"
+            "os.close(reading)\n"
+            "raise SystemExit(78)\n")
+        self.assertTrue(support.waited_until(
+            lambda: programs.ready_to_collect(pid), self.PATIENCE))
+        os.killpg(pid, 0)
+
+        self.assertEqual(("", 78), programs.stop_and_collect(pid, 0.2, 2.0))
+
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pid, 0)
+        self.assertFalse(programs.ready_to_collect(pid))
+
+    def test_a_signal_refusal_releases_the_terminal_wrapper_after_returning_its_code(self):
+        pid = self.given_running("raise SystemExit(78)")
+        self.assertTrue(support.waited_until(
+            lambda: programs.ready_to_collect(pid), self.PATIENCE))
+        with mock.patch.object(os, "killpg", side_effect=PermissionError("controlled refusal")):
+            trouble, code = programs.stop_and_collect(pid, 0.2, 0.2)
+        self.assertIn("could not be signalled", trouble)
+        self.assertEqual(78, code)
+        self.assertFalse(programs.ready_to_collect(pid),
+                         "a status already handed to the caller still occupies the registry")
+        self.assertEqual(programs.Collected(True, None), programs.collected(pid))
+
+    def test_stop_and_collect_does_not_invent_an_unowned_status(self):
+        child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
+                                 start_new_session=True)
+        self.started.append(child.pid)
+        self.addCleanup(child.wait, timeout=self.PATIENCE)
+        self.addCleanup(programs.stop, child.pid, 0.2, 2.0)
+        self.assertFalse(programs.ready_to_collect(child.pid))
+
+        self.assertEqual(("", None), programs.stop_and_collect(child.pid, 0.2, 2.0))
+
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(child.pid, 0)
+        self.assertIn("own process group", programs.stop_and_collect(os.getpid(), 0.2)[0])
+        self.assertIsNone(programs.stop_and_collect(os.getpid(), 0.2)[1])
+
+    def test_stop_and_collect_shares_the_gentle_deadline_and_keeps_the_firm_budget(self):
+        pid = self.given_running("raise SystemExit(78)")
+        self.assertTrue(support.waited_until(
+            lambda: programs.ready_to_collect(pid), self.PATIENCE))
+        wait = subprocess.Popen.wait
+        waited = []
+
+        def observed(child, timeout=None):
+            waited.append(timeout)
+            return wait(child, timeout=timeout)
+
+        # A controlled clock proves the arithmetic, including a scheduler overrun, without
+        # spending seconds asleep. The owned child's status still comes from the real process.
+        for elapsed, remaining in ((0.0, 3.0), (1.5, 1.5), (4.0, 0.0)):
+            with self.subTest(elapsed=elapsed):
+                clock = mock.Mock()
+                clock.monotonic.side_effect = [100.0, 100.0 + elapsed]
+                with mock.patch.object(programs, "time", clock), \
+                        mock.patch.object(subprocess.Popen, "wait", observed), \
+                        mock.patch.object(programs, "stop", return_value="") as stopped:
+                    self.assertEqual(("", 78), programs.stop_and_collect(pid, 3.0, 2.0))
+                stopped.assert_called_once_with(pid, gently_for=remaining, firmly_for=2.0)
+        self.assertEqual([1.5] * 3, waited)
 
     def test_what_it_says_is_appended_to_the_log(self):
         self.given_running("print('the gateway is up')")

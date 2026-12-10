@@ -1048,7 +1048,7 @@ class WhenAThreadIsRefused(Records):
 
 
 class WhoANoticeReaches(Records):
-    """An unsolicited notice reaches the allowlist; one person's answer never does."""
+    """An unsolicited notice reaches explicit recipients; a reply stays in its conversation."""
 
     def notifying(self, users: List[Person], **also: Any) -> List[Dict[str, Any]]:
         for user in users:
@@ -1056,6 +1056,7 @@ class WhoANoticeReaches(Records):
 
         async def exchange(reaching: Any) -> None:
             reaching.allow = [str(user.id) for user in users]
+            reaching.notice_settings = json.dumps({"notification_recipients": reaching.allow})
             said = {"do": "deliver", "id": "notice-1", "place": "999", "text": "gateway up",
                     "notice": True}
             said.update(also)
@@ -1063,7 +1064,7 @@ class WhoANoticeReaches(Records):
 
         return self.during(exchange)
 
-    def test_every_allowed_user_receives_the_notice_once(self) -> None:
+    def test_every_selected_recipient_receives_the_notice_once(self) -> None:
         second = Person(33)
         records = self.notifying([self.asker, second])
 
@@ -1121,16 +1122,95 @@ class WhoANoticeReaches(Records):
         self.assertTrue(primary.fp.closed)
         self.assertTrue(secondary.fp.closed)
 
-    def test_an_unreachable_allowed_user_refuses_before_notifying_anybody(self) -> None:
+    def test_an_unreachable_recipient_refuses_before_notifying_anybody(self) -> None:
         second = Person(33)
         second.dm_refuses = RuntimeError("DMs are closed")
         records = self.notifying([self.asker, second])
 
         refused = self.only(records, "failed")
-        self.assertIn("every allowed user", refused["why"])
+        self.assertIn("every notification recipient", refused["why"])
         self.assertNotIn(str(self.asker.id), refused["why"])
         self.assertNotIn(str(second.id), refused["why"])
         self.assertEqual({}, self.client.places)
+
+
+class ExplicitNoticeRecipients(Records):
+    def deliver_notice(self, settings, **extra):
+        self.client.users[33] = Person(33)
+
+        async def exchange(reaching):
+            reaching.allow = ["33", "22"]  # The recipient is deliberately not first.
+            message = {"id": "synthetic", "place": "999", "text": "synthetic report",
+                       "notice": True}
+            message.update(extra)
+            await reaching._deliver(message)
+
+        with mock.patch.dict(os.environ, {"RUNDESK_SETTINGS": json.dumps(settings)}):
+            return self.during(exchange)
+
+    def test_admission_alone_never_subscribes_anyone(self):
+        records = self.deliver_notice({})
+        self.only(records, "failed")
+        self.assertEqual({}, self.client.places)
+
+    def test_empty_recipients_never_fall_back_to_admission_or_stored_place(self):
+        records = self.deliver_notice({"notification_recipients": []})
+        self.only(records, "failed")
+        self.assertEqual({}, self.client.places)
+
+    def test_only_selected_recipient_gets_system_schedule_and_failure_notices(self):
+        for text in ("gateway up", "schedule started", "schedule result", "schedule failed",
+                     "skill changed", "delegation returned"):
+            with self.subTest(text=text):
+                self.client.places.clear()
+                records = self.deliver_notice({"notification_recipients": ["22"]}, text=text)
+                self.only(records, "delivered")
+                self.assertEqual([self.asker.direct.id], list(self.client.places))
+
+    def test_invalid_or_no_longer_admitted_recipients_refuse_before_sending(self):
+        for recipients in (None, "22", [22], ["22", "44"], ["place:22"], [""]):
+            with self.subTest(recipients=recipients):
+                records = self.deliver_notice({"notification_recipients": recipients})
+                self.only(records, "failed")
+                self.assertEqual({}, self.client.places)
+
+    def test_explicit_schedule_destination_keeps_its_authorized_audience(self):
+        records = self.deliver_notice({"notification_recipients": ["22"]},
+                                      to={"sender": "33"})
+        self.only(records, "delivered")
+        self.assertEqual([self.client.users[33].direct.id], list(self.client.places))
+
+    def test_thread_hint_cannot_redirect_default_notice_to_the_stored_place(self):
+        records = self.deliver_notice({"notification_recipients": ["22"]},
+                                      threaded="synthetic report", reply_to="61")
+        self.only(records, "delivered")
+        self.assertEqual([self.asker.direct.id], list(self.client.places))
+
+    def test_malformed_settings_refuse_notices_but_keep_replies(self):
+        async def exchange(reaching):
+            reaching.notice_settings = "{broken"
+            await reaching._deliver({"id": "notice", "place": "500", "text": "synthetic",
+                                     "notice": True})
+            await reaching._deliver({"id": "reply", "place": "500", "text": "synthetic"})
+        records = self.during(exchange)
+        self.assertEqual("notice", self.only(records, "failed")["id"])
+        self.assertEqual("reply", self.only(records, "delivered")["id"])
+        self.assertEqual(1, len(self.client.places[500].sent))
+
+    def test_running_adapter_keeps_startup_settings_until_restarted(self):
+        async def exchange(reaching):
+            with mock.patch.dict(os.environ, {"RUNDESK_SETTINGS": '{"notification_recipients": ["22]}' } ):
+                await reaching._deliver({"id": "notice", "place": "500", "text": "synthetic",
+                                         "notice": True})
+        with mock.patch.dict(os.environ, {"RUNDESK_SETTINGS": "{}"}):
+            records = self.during(exchange)
+        self.only(records, "failed")
+        self.assertEqual({}, self.client.places)
+
+    def test_empty_recipients_do_not_block_normal_replies(self):
+        records = self.deliver_notice({"notification_recipients": []}, notice=False, place="500")
+        self.only(records, "delivered")
+        self.assertEqual([500], list(self.client.places))
 
 
 class WhatADeliveryQuotes(Records):

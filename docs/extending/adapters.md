@@ -590,9 +590,11 @@ words describing a file are what a reader wants above it, and a platform hangs a
 the message it came with. A record carrying `files` and an empty `text` is one to take; a record with
 neither is never sent.
 
-**`notice: true` is permission to fan out, not a second destination.** It appears only on gateway
+**`notice: true` identifies unsolicited delivery, not its authorized audience.** It appears only on gateway
 notices, schedule announcements and reports, and other unsolicited delivery. An adapter that can
-privately address the allowed identities may give each one a copy; the shipped Discord adapter does.
+privately address configured notification recipients may give each one a copy. Discord reads
+`notification_recipients` from `RUNDESK_SETTINGS`; missing or empty sends to nobody. Admission
+alone never selects a recipient.
 An adapter that does not implement fan-out ignores the optional field and keeps delivering to
 `place`, which preserves the existing contract. Never infer this from the text and never fan out a
 delivery without it: ordinary answers belong only in the conversation that asked.

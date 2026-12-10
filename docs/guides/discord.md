@@ -109,14 +109,17 @@ Run:
 ```sh
 discord_user_id=123456789012345678
 rundesk channels add ava discord --allow "$discord_user_id" --notify
+rundesk channels configure ava discord --notify-to "$discord_user_id"
 ```
 
 Replace `ava` with the agent's name and the example ID with your own. Rundesk asks for the bot token
 without echoing it, connects to Discord, verifies Message Content Intent, and only then saves the
 channel.
 
-Use `--notify` for the first channel you add. `--allow` controls who may reach the agent and who
-receives private gateway notices, schedule results, and returned delegated work. `--notify` selects
+Use `--notify` for the first channel you add. `--allow` controls who may reach the agent.
+`--notify-to` separately selects who receives private gateway notices, default schedule results,
+and returned delegated work; repeat it for multiple recipients. Missing or empty recipients
+receive nothing, and changing admission never subscribes another person. `--notify` selects
 Discord as the adapter for those unsolicited messages. Direct replies still go only to the DM,
 room, or thread that asked.
 
@@ -144,6 +147,7 @@ Then test the surfaces you enabled:
 If the bot answers but never speaks first, mark the channel for notifications and restart:
 
 ```sh
+rundesk channels configure ava discord --notify-to "$discord_user_id"
 rundesk channels configure ava discord --notify
 rundesk gateways restart ava
 ```

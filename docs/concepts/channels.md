@@ -74,7 +74,10 @@ naming a sender, which is what every channel could do before this existed.
 
 **At most one channel may be `notified`**, held by a partial unique index. That is the channel gateway
 notices, scheduled results and other unprompted messages go to; it does not select one person. The
-shipped Discord adapter privately gives every user on that channel's allowlist one copy. The channel
+shipped Discord adapter privately sends only to `settings.notification_recipients`, a JSON array
+of admitted user IDs selected with `channels configure --notify-to`. Missing or empty means no
+default notices, never the admission list. Configure recipients explicitly before an upgrade
+restart; admission order does not establish ownership. The channel
 is moved in one transaction rather than set directly, because a caller that clears the old one and
 then fails to set the new leaves an agent that tells nobody anything.
 
