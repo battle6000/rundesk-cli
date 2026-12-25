@@ -1243,7 +1243,78 @@ class WaitingForTheInstall(Firing):
         os.close(holding)
         self.look_at(9, 2)
         self.assertEqual(["often"], sorted(self.watching.running), self.said())
+        # One run answers for every minute it waited through, so it claims the latest of them.
+        self.assertEqual(due.as_minute(datetime.datetime(2026, 8, 5, 9, 2)),
+                         self.watching.running["often"].fired_for)
+        self.look_at(9, 2)
         self.assertEqual(1, self.started_lines("often"), self.said())
+
+    def test_an_every_minute_run_held_past_the_bound_fails_once_and_a_later_minute_runs(self):
+        # Due again on every beat, it must still reach the bound of the wait that began at 09:00.
+        self.given("often", cron="* * * * *")
+        telling = ATelling()
+        holding = self.held_by_another_command()
+        for minute in range(0, 17):
+            self.look_at(9, minute, telling=telling)
+        self.assertEqual(kept.FAILED, self.outcome_of("often"), self.said())
+        self.assertEqual(1, self.said().count("often did not start"), self.said())
+        told = [said for said in telling.remarks if "often did not start" in said]
+        self.assertEqual(1, len(told), telling.remarks)
+        self.assertEqual(0, self.started_lines("often"), self.said())
+
+        os.close(holding)
+        self.look_at(9, 17, telling=telling)
+        self.assertEqual(["often"], sorted(self.watching.running), self.said())
+        self.assertEqual(due.as_minute(datetime.datetime(2026, 8, 5, 9, 17)),
+                         self.watching.running["often"].fired_for,
+                         "the wait that failed started late after all")
+        self.assertEqual(1, self.started_lines("often"), self.said())
+        self.assertEqual(1, self.said().count("often did not start"), self.said())
+
+    def assert_not_started_once_its_until_has_passed(self, name, telling):
+        holding = self.held_by_another_command()
+        self.look_at(9, 0, telling=telling)
+        os.close(holding)
+        self.look_at(9, 2, telling=telling)
+        self.assertEqual({}, self.watching.running, self.said())
+        self.assertEqual(0, self.started_lines(name), self.said())
+        self.assertEqual(kept.FAILED, self.outcome_of(name), self.said())
+        gave_up = [line for line in self.said().splitlines() if f"{name} did not start" in line]
+        self.assertEqual(1, len(gave_up), self.said())
+        self.assertIn("--until", gave_up[0])
+        self.assertEqual(1, len([said for said in telling.remarks if "did not start" in said]),
+                         telling.remarks)
+        self.look_at(9, 3, telling=telling)
+        self.assertEqual(0, self.started_lines(name), self.said())
+
+    def test_a_repeating_run_whose_until_passed_while_it_waited_is_not_started(self):
+        self.given("daily", cron="0 9 * * *", expire_at="2026-08-05T09:01")
+        self.assert_not_started_once_its_until_has_passed("daily", ATelling())
+
+    def test_a_one_time_run_whose_until_passed_while_it_waited_is_not_started(self):
+        kept.added(self.agent, "once", {"run_at": "2026-08-05T09:00",
+                                        "expire_at": "2026-08-05T09:01",
+                                        "command": SAYS_SOMETHING})
+        self.assert_not_started_once_its_until_has_passed("once", ATelling())
+
+    def test_two_runs_held_together_are_settled_each_by_its_own_bound(self):
+        self.given("early", cron="0 9 * * *")
+        self.given("later", cron="10 9 * * *")
+        holding = self.held_by_another_command()
+        self.look_at(9, 0)
+        self.look_at(9, 10)
+        self.look_at(9, 16)
+        self.assertEqual(kept.FAILED, self.outcome_of("early"), self.said())
+        self.assertIsNone(self.outcome_of("later"), self.said())
+        os.close(holding)
+        self.look_at(9, 17)
+        self.assertEqual(["later"], sorted(self.watching.running), self.said())
+        self.assertEqual(due.as_minute(datetime.datetime(2026, 8, 5, 9, 10)),
+                         self.watching.running["later"].fired_for)
+        self.assertTrue(self.waited_for_an_outcome("later", kept.DONE), self.said())
+        self.assertEqual(kept.FAILED, self.outcome_of("early"))
+        self.assertEqual(0, self.started_lines("early"), self.said())
+        self.assertEqual(1, self.started_lines("later"), self.said())
 
 
 if __name__ == "__main__":

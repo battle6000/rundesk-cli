@@ -100,15 +100,29 @@ coming up on Monday does not fire Friday's.
 Starting a firing takes the install's work-admission lock, which an update or a gateway restart
 holds for as long as it runs. A run that comes due while that lock is held **stays due**: nothing is
 claimed, the log says once that it is waiting, and each beat asks for the lock again, without
-waiting, until it is free. It then starts for the minute it was due for — however many beats later —
-and that minute is claimed exactly as any other, so it runs once and never twice. A repeating
-schedule due again while it waits does not queue a second run.
+waiting, until it is free. The first ask, in the minute it is due, still waits up to ten seconds
+inside the beat, as it always has; several schedules first held off together each spend that.
 
-**The wait is bounded.** Fifteen minutes after the minute it was due for, a run that has still not
-started is written down as `failed` for that minute, and the log and the schedule's report
-destination both say `did not start` with the lock's own reason. A gateway that stops while a run is
-waiting writes it down the same way, because nothing on disk would otherwise say it was ever due.
-Before this, such a run was dropped without a line.
+When the lock is free the run starts once, and claims the latest minute it answers for — the one it
+was due for, or the current one when the schedule is due again by then — exactly as any claim is
+written, so it runs once and never twice. A repeating schedule due again while it waits joins that
+wait: it does not queue a second run, and it does not make the wait any longer. Each schedule is
+asked for at most once a beat, and a wait is settled before the same schedule can be newly due.
+
+**The wait is bounded, for every schedule.** Fifteen minutes after the minute the wait began, a run
+that has still not started is written down as `failed` for that minute, and the log and the
+schedule's report destination both say `did not start` with the lock's first reason, once. It never
+starts afterwards; a later minute of a repeating schedule is a new occurrence and runs or waits on
+its own. **`--until` still ends it:** a held run whose `--until` passes before it can start is not
+started, and is written down as `failed` with `did not start: its --until … passed`. A one-time run
+is still started after its own moment, which is the point of waiting. A gateway that stops while a
+run is waiting writes it down as `failed` too, because nothing on disk would otherwise say it was
+ever due.
+
+**After a crash, a waiting run has no outcome.** The wait is held in the gateway's memory. A gateway
+killed outright, or a machine losing power, leaves the `is waiting` line in the log and nothing in
+the schedule's record: no claim, no `failed`. The next gateway asks only what is due now, so a
+one-time run whose moment has passed is not retried, and a repeating one waits for its next minute.
 
 ## The claim is a lock, and the work itself holds it
 
@@ -157,7 +171,8 @@ Everything below is read from `rundesk schedules list <agent>`, `rundesk schedul
 | nothing in the log at all | no gateway is up for that agent. `rundesk gateways` |
 | `skipped: what it started last time is still running` | the previous firing has not ended, so this occurrence was let go and said so |
 | `is waiting for another command to finish with this install` | an update or a restart holds the install, and the run starts once it is free |
-| `did not start` | the program is not on the machine, or is not executable — or another command held the install for over fifteen minutes, which the line says |
+| `did not start` | the program is not on the machine, or is not executable — or another command held the install for over fifteen minutes, or past its `--until`, which the line says |
+| `is waiting…` in the log and `LAST` never changed | the gateway was killed or the machine lost power while the run waited; nothing was recorded |
 | `was interrupted: the gateway that started it is gone` | a gateway went away mid-run, and what the work came to cannot be read |
 
 **A schedule nobody can understand does not stop the others.** A typo in the fourth of five is a

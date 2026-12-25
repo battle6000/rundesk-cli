@@ -73,7 +73,7 @@ import shlex
 import signal
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Protocol
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Protocol, Tuple
 
 from rundesk.agents import directory
 from rundesk.core import config, paths
@@ -163,7 +163,7 @@ ANNOUNCING_AT_MOST = 10.0
 #: How long a due run may wait for this install's work-admission lock before it is written down as a
 #: failed run. An update or a gateway restart holds that lock for as long as it runs, and a run that
 #: came due meanwhile is tried again on every beat rather than lost: the minute it is due is claimed
-#: only once it starts, so it cannot run twice. Measured from the minute it was due, by the clock
+#: only once it starts, so it cannot run twice. Measured from the minute the wait began, by the clock
 #: the gateway reads on each beat (the same clock that decided it was due), so a case can drive it
 #: with the moments it hands in; a clock stepped forward ends the wait early, never silently.
 ADMISSION_WAITS_AT_MOST = datetime.timedelta(minutes=15)
@@ -638,48 +638,70 @@ def looked(agent: str, where: Path, watching: Watching,
     announcing_until = time.monotonic() + ANNOUNCING_AT_MOST
     if watching.waiting is None:
         watching = watching._replace(waiting={})
-    due_now = due.due(wanted, now, already)
-    for one in due_now:
+    # Waits are settled first, so a schedule due again on every beat cannot outrun its own bound,
+    # and each schedule is asked for at most once in a pass.
+    watching, settled = _still_waiting(agent, where, watching, wanted, already, now, starting,
+                                       asking, telling, announcing_until)
+    for one in due.due(wanted, now, already):
+        if one.name in settled:
+            continue
         with contextlib.suppress(Exception):                    # see the docstring.
-            # A run already waiting asks without waiting again, as `_still_waiting` does.
             watching = _fired(agent, where, watching, one, now, starting, asking, telling,
-                              announcing_until,
-                              waiting=0.0 if one.name in watching.waiting else None)
-    watching = _still_waiting(agent, where, watching, wanted, already, now, starting, asking,
-                              telling, announcing_until, {one.name for one in due_now})
+                              announcing_until)
     return watching
 
 
 def _still_waiting(agent: str, where: Path, watching: Watching, wanted: List[due.Schedule],
                    already: Dict[str, datetime.datetime], now: datetime.datetime,
                    starting: Starting, asking: Optional[Starting], telling: Optional[Telling],
-                   announcing_until: float, due_now: set) -> Watching:
-    """Ask again for each run another command held off, or give it up once it has waited too long.
+                   announcing_until: float) -> Tuple[Watching, set]:
+    """Settle each run another command held off: start it, keep it waiting, or give it up.
 
-    A run due again this minute was asked for above, and asking twice in one beat is how it would
-    start twice. One that is no longer due for its minute — it has started since, been turned off,
-    changed or taken away — is let go, by the same `due.due` rule that decided it was due. Asked
-    without waiting, so a beat with several runs held off is never held up by them.
+    Handed back with the names settled here, which the rest of the pass leaves alone: asking twice
+    in one beat is how a run would start twice, and a new due minute of a waiting schedule joins its
+    wait rather than beginning another. The bound is counted from the minute the wait began, so
+    joining it never lengthens it.
+
+    In this order, each against the minute the wait began unless said otherwise:
+
+    1. **No longer due for that minute** — it has started since, been turned off, changed or taken
+       away, by the same `due.due` rule that decided it was due — and it is let go. That rule's own
+       *one moment has passed* is deliberately not asked again against now: waiting past its minute
+       is what a held-off one-time run is for.
+    2. **Its `--until` has passed by now**, by `due.expired`'s rule, and it is written down as
+       failed: an owner's stated end is not moved by the wait.
+    3. **Past `ADMISSION_WAITS_AT_MOST`**, and it is written down as failed with its first reason.
+    4. Otherwise it is asked for once more, without waiting. A run that starts claims the latest
+       minute it answers for — this one, if the schedule is due now as well — so the minutes it
+       waited through do not each start it again.
     """
+    settled = set()
     rows = {one.name: one for one in wanted}
+    this_minute = now.replace(second=0, microsecond=0)
     for name, held in list((watching.waiting or {}).items()):
-        if name in due_now:
-            continue
+        settled.add(name)
         one = rows.get(name)
         minute = due.from_minute(held.fired_for)
         if one is None or minute is None or not due.due([one], minute, already):
             watching.waiting.pop(name, None)
             continue
         with contextlib.suppress(Exception):                    # see `looked`.
+            if one.until is not None and one.until <= this_minute:
+                watching.waiting.pop(name, None)
+                _gave_up(agent, where, one.name, held, telling, one.reports_to,
+                         f"its --until of {due.as_minute(one.until)} passed while another "
+                         "command held this install")
+                continue
             if now - minute > ADMISSION_WAITS_AT_MOST:
+                watching.waiting.pop(name, None)
                 waited = int(ADMISSION_WAITS_AT_MOST.total_seconds() // 60)
                 _gave_up(agent, where, one.name, held, telling, one.reports_to,
                          f"another command held this install for over {waited} minutes")
-                watching.waiting.pop(name, None)
                 continue
+            claims = (due.as_minute(now) if due.due([one], now, already) else held.fired_for)
             watching = _fired(agent, where, watching, one, now, starting, asking, telling,
-                              announcing_until, held.fired_for, 0.0)
-    return watching
+                              announcing_until, claims, 0.0)
+    return watching, settled
 
 
 def _gave_up(agent: str, where: Path, name: str, held: Waiting, telling: Optional[Telling],
