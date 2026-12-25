@@ -160,6 +160,14 @@ ANNOUNCED_WITHIN = 5.0
 #: looking like that.
 ANNOUNCING_AT_MOST = 10.0
 
+#: How long a due run may wait for this install's work-admission lock before it is written down as a
+#: failed run. An update or a gateway restart holds that lock for as long as it runs, and a run that
+#: came due meanwhile is tried again on every beat rather than lost: the minute it is due is claimed
+#: only once it starts, so it cannot run twice. Measured from the minute it was due, by the clock
+#: the gateway reads on each beat (the same clock that decided it was due), so a case can drive it
+#: with the moments it hands in; a clock stepped forward ends the wait early, never silently.
+ADMISSION_WAITS_AT_MOST = datetime.timedelta(minutes=15)
+
 
 class Occupied(Exception):
     """What this schedule started last time is still running, so a second one may not begin.
@@ -241,6 +249,21 @@ class Watching(NamedTuple):
 
     running: Dict[str, Running]
     complained: Dict[str, str]
+    waiting: Optional[Dict[str, "Waiting"]] = None
+
+
+class Waiting(NamedTuple):
+    """A run that came due while another command held this install, and is still to start.
+
+    `fired_for` is the minute it was due for, which is what it claims when `_still_waiting` starts
+    it, however many beats later; one due again in the meantime claims that later minute instead.
+    `why` is what the lock said the first time, so a run that never starts names the reason.
+    Held in memory only: a gateway that stops while a run waits writes it down as failed (see
+    `stopping`), because nothing on disk would otherwise say it was ever due.
+    """
+
+    fired_for: str
+    why: str
 
 
 class Starting(Protocol):
@@ -364,7 +387,7 @@ def the_environment() -> Dict[str, str]:
 
 
 @contextlib.contextmanager
-def claiming(agent: str, name: str) -> Iterator[int]:
+def claiming(agent: str, name: str, waiting: Optional[float] = None) -> Iterator[int]:
     """Take this schedule's lock for the length of the block. `Occupied` when somebody has it.
 
     **The claim is the check**, exactly as `gateways.standing.holding` is: anything that asks
@@ -381,7 +404,8 @@ def claiming(agent: str, name: str) -> Iterator[int]:
     **The file itself is left alone.** A lock lives on the inode, so unlinking it hands the name
     away and lets the next claim lock a fresh inode while this one is still held.
     """
-    with locking.only_one(paths.work_admission_lock(), guarding="admitting scheduled work"):
+    with locking.only_one(paths.work_admission_lock(), guarding="admitting scheduled work",
+                          waiting=waiting):
         at = directory.schedules(agent)
         at.mkdir(parents=True, exist_ok=True)
         held = os.open(at / f"{name}{LOCK_ENDS}", os.O_CREAT | os.O_RDWR, 0o600)
@@ -612,11 +636,62 @@ def looked(agent: str, where: Path, watching: Watching,
     # **One announcing budget for the whole pass**, decided here because this is the only place
     # that knows how many schedules are about to fire. See `ANNOUNCING_AT_MOST`.
     announcing_until = time.monotonic() + ANNOUNCING_AT_MOST
-    for one in due.due(wanted, now, already):
+    if watching.waiting is None:
+        watching = watching._replace(waiting={})
+    due_now = due.due(wanted, now, already)
+    for one in due_now:
         with contextlib.suppress(Exception):                    # see the docstring.
+            # A run already waiting asks without waiting again, as `_still_waiting` does.
             watching = _fired(agent, where, watching, one, now, starting, asking, telling,
-                              announcing_until)
+                              announcing_until,
+                              waiting=0.0 if one.name in watching.waiting else None)
+    watching = _still_waiting(agent, where, watching, wanted, already, now, starting, asking,
+                              telling, announcing_until, {one.name for one in due_now})
     return watching
+
+
+def _still_waiting(agent: str, where: Path, watching: Watching, wanted: List[due.Schedule],
+                   already: Dict[str, datetime.datetime], now: datetime.datetime,
+                   starting: Starting, asking: Optional[Starting], telling: Optional[Telling],
+                   announcing_until: float, due_now: set) -> Watching:
+    """Ask again for each run another command held off, or give it up once it has waited too long.
+
+    A run due again this minute was asked for above, and asking twice in one beat is how it would
+    start twice. One that is no longer due for its minute — it has started since, been turned off,
+    changed or taken away — is let go, by the same `due.due` rule that decided it was due. Asked
+    without waiting, so a beat with several runs held off is never held up by them.
+    """
+    rows = {one.name: one for one in wanted}
+    for name, held in list((watching.waiting or {}).items()):
+        if name in due_now:
+            continue
+        one = rows.get(name)
+        minute = due.from_minute(held.fired_for)
+        if one is None or minute is None or not due.due([one], minute, already):
+            watching.waiting.pop(name, None)
+            continue
+        with contextlib.suppress(Exception):                    # see `looked`.
+            if now - minute > ADMISSION_WAITS_AT_MOST:
+                waited = int(ADMISSION_WAITS_AT_MOST.total_seconds() // 60)
+                _gave_up(agent, where, one.name, held, telling, one.reports_to,
+                         f"another command held this install for over {waited} minutes")
+                watching.waiting.pop(name, None)
+                continue
+            watching = _fired(agent, where, watching, one, now, starting, asking, telling,
+                              announcing_until, held.fired_for, 0.0)
+    return watching
+
+
+def _gave_up(agent: str, where: Path, name: str, held: Waiting, telling: Optional[Telling],
+             aimed: Optional[due.Target], because: str) -> None:
+    """Write down a run that never started as a failed run of its minute, and say why, once."""
+    said = f"schedule {name} did not start: {because} ({held.why})"
+    _note(where, said, logs.ERROR)
+    if _claimed(agent, where, name, held.fired_for):
+        _became(agent, where, name, kept.FAILED)
+    if telling is not None:
+        with contextlib.suppress(Exception):                    # a channel that is down
+            telling.say(said, aimed)
 
 
 def managed(agent: str, where: Path, watching: Watching, one: due.Schedule,
@@ -647,7 +722,8 @@ def noted_once(where: Path, watching: Watching, about: str, said: str) -> Watchi
 def _fired(agent: str, where: Path, watching: Watching, one: due.Schedule,
            now: datetime.datetime, starting: Starting,
            asking: Optional[Starting], telling: Optional[Telling] = None,
-           announcing_until: float = 0.0) -> Watching:
+           announcing_until: float = 0.0, fired_for: Optional[str] = None,
+           waiting: Optional[float] = None) -> Watching:
     """Start one schedule that is due, in the order the guarantees require.
 
     1. **Take the lock**, because that is what says the last one has finished. Refused → say so, and
@@ -657,10 +733,16 @@ def _fired(agent: str, where: Path, watching: Watching, one: due.Schedule,
        happened with nothing recording it is work that repeats on the way back up, which is the very
        thing writing it first is for.
     3. **Write the record**, then spawn.
+
+    The lock is the install's as well as the schedule's: another command changing this install
+    holds it, and then nothing is claimed and the run is kept in `watching.waiting` for `looked` to
+    ask again. `fired_for` is the minute such a run was due for, when it is asked again later.
     """
-    minute = due.as_minute(now)
+    minute = fired_for or due.as_minute(now)
     try:
-        with claiming(agent, one.name) as held:
+        with claiming(agent, one.name, waiting) as held:
+            if watching.waiting is not None:
+                watching.waiting.pop(one.name, None)
             _note(where, f"schedule {one.name} is due for {minute}")
             if not _claimed(agent, where, one.name, minute):
                 _note(where, f"schedule {one.name} was not started: its firing could not be "
@@ -675,9 +757,21 @@ def _fired(agent: str, where: Path, watching: Watching, one: due.Schedule,
             return _spawned(agent, where, watching, one, minute, held, run_by, telling,
                             announcing_until)
     except Occupied:
+        if watching.waiting is not None:
+            watching.waiting.pop(one.name, None)
         _note(where, f"schedule {one.name} skipped: what it started last time is still running",
                   logs.WARNING)
         _claimed(agent, where, one.name, minute)
+        return watching
+    except locking.Stuck as why:
+        if watching.waiting is None:
+            watching = watching._replace(waiting={})
+        if one.name in watching.waiting:
+            # Already waiting: the first reason stands, and it is said once per occurrence.
+            return watching
+        watching.waiting[one.name] = Waiting(minute, str(why))
+        _note(where, f"schedule {one.name} is waiting for another command to finish with this "
+                     f"install, and is tried again each beat: {why}", logs.WARNING)
         return watching
 
 
@@ -915,6 +1009,11 @@ def stopping(agent: str, where: Path, watching: Watching, within: float) -> Watc
     nobody here: its process group was never ours to signal, and ending a stranger's program on the
     way out is worse than leaving it to finish.
     """
+    for name, held in list((watching.waiting or {}).items()):
+        with contextlib.suppress(Exception):                    # see below.
+            _gave_up(agent, where, name, held, None, None,
+                     "this gateway stopped while another command held this install")
+        watching.waiting.pop(name, None)
     mine = [one for one in watching.running.values() if one.mine and one.pid]
     if not mine:
         return watching

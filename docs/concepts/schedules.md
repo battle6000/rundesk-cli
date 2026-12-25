@@ -95,6 +95,21 @@ gateway back within seconds — ran the same schedule twice for the one minute i
 it: being due is only ever asked about *now*, and there is no backlog anywhere to replay. A gateway
 coming up on Monday does not fire Friday's.
 
+## A run held off by another command waits, and is not lost
+
+Starting a firing takes the install's work-admission lock, which an update or a gateway restart
+holds for as long as it runs. A run that comes due while that lock is held **stays due**: nothing is
+claimed, the log says once that it is waiting, and each beat asks for the lock again, without
+waiting, until it is free. It then starts for the minute it was due for — however many beats later —
+and that minute is claimed exactly as any other, so it runs once and never twice. A repeating
+schedule due again while it waits does not queue a second run.
+
+**The wait is bounded.** Fifteen minutes after the minute it was due for, a run that has still not
+started is written down as `failed` for that minute, and the log and the schedule's report
+destination both say `did not start` with the lock's own reason. A gateway that stops while a run is
+waiting writes it down the same way, because nothing on disk would otherwise say it was ever due.
+Before this, such a run was dropped without a line.
+
 ## The claim is a lock, and the work itself holds it
 
 Before a firing starts, rundesk takes an exclusive lock on `<schedule>.lock` in the agent's
@@ -141,7 +156,8 @@ Everything below is read from `rundesk schedules list <agent>`, `rundesk schedul
 | `LAST` says `running` and has for hours | the work has not finished. The log says when it started; `<schedule>.out` says what it has written |
 | nothing in the log at all | no gateway is up for that agent. `rundesk gateways` |
 | `skipped: what it started last time is still running` | the previous firing has not ended, so this occurrence was let go and said so |
-| `did not start` | the program is not on the machine, or is not executable |
+| `is waiting for another command to finish with this install` | an update or a restart holds the install, and the run starts once it is free |
+| `did not start` | the program is not on the machine, or is not executable — or another command held the install for over fifteen minutes, which the line says |
 | `was interrupted: the gateway that started it is gone` | a gateway went away mid-run, and what the work came to cannot be read |
 
 **A schedule nobody can understand does not stop the others.** A typo in the fourth of five is a

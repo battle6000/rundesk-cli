@@ -28,8 +28,9 @@ from unittest import mock
 
 import support
 from rundesk.agents import directory, records
+from rundesk.core import paths
 from rundesk.schedules import due, firing, kept
-from rundesk.utils import logs, programs
+from rundesk.utils import locking, logs, programs
 
 #: How long a case will wait for a child to do something before calling it a failure. Generous,
 #: because it is a real fork and exec on a machine that may be loaded, and a ceiling rather than a
@@ -1113,6 +1114,136 @@ class WhereOneFiringReports(SayingAScheduleHasBegun):
 def records_of_the_firing(case, name):
     """What is written beside a firing while it runs, as the record on disk really holds it."""
     return json.loads(firing.record_of(case.agent, name).read_text(encoding="utf-8"))
+
+
+#: The minute the held-off runs below were due for, as a claim writes it.
+NINE = due.as_minute(datetime.datetime(2026, 8, 5, 9, 0))
+
+
+class WaitingForTheInstall(Firing):
+    """A run that comes due while another command holds this install is not lost.
+
+    Admitting a firing takes the install's work-admission lock, which an update or a gateway restart
+    holds for as long as it runs. A run that could not have it was dropped without a line: its
+    minute was never claimed, and a minute is due only once. Now it stays due and is asked for again
+    on each beat, starts once the lock is free, and runs once; held past `ADMISSION_WAITS_AT_MOST`,
+    it is written down as failed and the reason said.
+
+    The lock is held here by a second open of the same file, which `flock` treats exactly as another
+    process. The first wait is shortened, as `locking.WAITING_SECONDS` allows.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.watching = firing.Watching({}, {})
+        patcher = mock.patch.object(locking, "WAITING_SECONDS", 0.05)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def held_by_another_command(self):
+        """Take the work-admission lock the way another process would, until the case lets go."""
+        at = paths.work_admission_lock()
+        at.parent.mkdir(parents=True, exist_ok=True)
+        holding = os.open(at, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(holding, fcntl.LOCK_EX)
+
+        def let_go():
+            with contextlib.suppress(OSError):
+                os.close(holding)
+        self.addCleanup(let_go)
+        return holding
+
+    def look_at(self, hour, minute, **also):
+        self.watching = self.look(at=datetime.datetime(2026, 8, 5, hour, minute),
+                                  watching=self.watching, **also)
+        return self.watching
+
+    def started_lines(self, name):
+        return self.said().count(f"schedule {name} started as pid")
+
+    def assert_starts_once_after_the_install_is_free(self, name):
+        holding = self.held_by_another_command()
+        self.look_at(9, 0)
+        self.look_at(9, 1)
+        self.assertEqual({}, self.watching.running, self.said())
+        self.assertIsNone(kept.one(self.agent, name)["last_fired_for"],
+                          "a run that never started claimed its minute")
+        self.assertIn(f"schedule {name} is waiting", self.said())
+
+        os.close(holding)
+        self.look_at(9, 2)
+        self.assertEqual([name], sorted(self.watching.running), self.said())
+        self.assertEqual(NINE, self.watching.running[name].fired_for)
+        self.assertTrue(self.waited_for_an_outcome(name, kept.DONE), self.said())
+        self.look_at(9, 3)
+        self.look_at(9, 4)
+        self.assertEqual(1, self.started_lines(name), self.said())
+
+    def test_a_repeating_run_held_off_by_another_command_starts_once_it_is_free(self):
+        self.given("daily", cron="0 9 * * *")
+        self.assert_starts_once_after_the_install_is_free("daily")
+
+    def test_a_one_time_run_held_off_by_another_command_starts_once_it_is_free(self):
+        kept.added(self.agent, "once", {"run_at": "2026-08-05T09:00", "command": SAYS_SOMETHING})
+        self.assert_starts_once_after_the_install_is_free("once")
+        self.assertEqual({}, firing.looked(self.agent, self.where, firing.Watching({}, {}),
+                                           moment=datetime.datetime(2026, 8, 5, 9, 5)).running)
+
+    def test_a_run_the_install_never_frees_is_written_down_as_failed_and_says_why(self):
+        self.given("daily", cron="0 9 * * *")
+        telling = ATelling()
+        self.held_by_another_command()
+        self.look_at(9, 0, telling=telling)
+        self.look_at(9, 10, telling=telling)
+        self.assertIsNone(self.outcome_of("daily"), self.said())
+        self.look_at(9, 16, telling=telling)
+        self.assertEqual(kept.FAILED, self.outcome_of("daily"), self.said())
+        self.assertEqual(NINE, kept.one(self.agent, "daily")["last_fired_for"])
+        gave_up = [line for line in self.said().splitlines() if "daily did not start" in line]
+        self.assertEqual(1, len(gave_up), self.said())
+        self.assertIn("admitting scheduled work", gave_up[0])
+        self.assertIn("longer than 0.05 seconds", gave_up[0],
+                      "the reason given up with is not the one the first wait gave")
+        self.assertEqual(1, self.said().count("daily is waiting"), self.said())
+        told = [said for said in telling.remarks if "daily did not start" in said]
+        self.assertEqual(1, len(told), telling.remarks)
+        self.look_at(9, 20, telling=telling)
+        self.assertEqual(1, self.said().count("daily did not start"), self.said())
+        self.assertEqual(0, self.started_lines("daily"))
+
+    def test_the_next_occurrence_held_off_again_says_again_that_it_is_waiting(self):
+        self.given("daily", cron="0 9 * * *")
+        self.held_by_another_command()
+        self.look_at(9, 0)
+        self.look_at(9, 16)
+        self.watching = self.look(at=datetime.datetime(2026, 8, 6, 9, 0), watching=self.watching)
+        self.assertEqual(2, self.said().count("daily is waiting"), self.said())
+
+    def test_a_one_time_run_the_install_never_frees_is_written_down_as_failed(self):
+        kept.added(self.agent, "once", {"run_at": "2026-08-05T09:00", "command": SAYS_SOMETHING})
+        self.held_by_another_command()
+        self.look_at(9, 0)
+        self.look_at(9, 16)
+        self.assertEqual(kept.FAILED, self.outcome_of("once"), self.said())
+        self.assertIn("once did not start", self.said())
+
+    def test_a_gateway_stopping_while_a_run_waits_writes_it_down_as_failed(self):
+        self.given("daily", cron="0 9 * * *")
+        self.held_by_another_command()
+        self.look_at(9, 0)
+        firing.stopping(self.agent, self.where, self.watching, within=1.0)
+        self.assertEqual(kept.FAILED, self.outcome_of("daily"), self.said())
+        self.assertIn("daily did not start: this gateway stopped", self.said())
+
+    def test_a_run_due_again_while_it_waits_starts_once_and_not_twice(self):
+        self.given("often", cron="* * * * *")
+        holding = self.held_by_another_command()
+        self.look_at(9, 0)
+        self.look_at(9, 1)
+        os.close(holding)
+        self.look_at(9, 2)
+        self.assertEqual(["often"], sorted(self.watching.running), self.said())
+        self.assertEqual(1, self.started_lines("often"), self.said())
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ topic page — and it does not argue for the design. Every file takes the same c
 | [command-json.md](./command-json.md) | The machine-readable answer three listings give |
 | [provider-account-alias.md](./provider-account-alias.md) | Additional provider accounts, and the alias that selects one |
 | [rundesk-instructions.md](./rundesk-instructions.md) | What every turn is told, and who owns each layer of it |
+| [schedule-admission-wait.md](./schedule-admission-wait.md) | A due run held off by another command |
 | [schedule-notification-target.md](./schedule-notification-target.md) | The one destination a schedule reports to |
 | [team-catalog.md](./team-catalog.md) | Versioned agent teams, and what an install owes their declaration |
 
